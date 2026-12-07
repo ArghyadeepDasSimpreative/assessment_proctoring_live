@@ -30,6 +30,8 @@ venv.bak/
 .env
 .env.*
 !.env.example
+!.env.dev.example
+!.env.prod.example
 
 *.pem
 *.key
@@ -41,7 +43,7 @@ secrets/
 credentials/
 
 # =========================
-# FastAPI / Uvicorn
+# Application Logs
 # =========================
 
 *.log
@@ -51,6 +53,7 @@ uvicorn.log
 # Runtime files
 *.pid
 *.sock
+*.lock.pid
 
 # =========================
 # SQLite / Local Database
@@ -58,9 +61,17 @@ uvicorn.log
 
 *.db
 *.db-journal
+*.db-wal
+*.db-shm
+
 *.sqlite
 *.sqlite3
 *.sqlite-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-journal
+*.sqlite3-wal
+*.sqlite3-shm
 
 data/
 runtime/
@@ -80,6 +91,7 @@ uploads/
 offline_queue/
 
 # Images/audio generated during runtime
+
 *.wav
 *.webm
 
@@ -87,19 +99,15 @@ offline_queue/
 # PyInstaller
 # =========================
 
-build/
-dist/
-
-*.spec
-
-# If we later keep a customized .spec file,
-# remove "*.spec" from this gitignore.
+/build/
+/dist/
 
 # =========================
 # Packaging / Installers
 # =========================
 
 installer/output/
+installer/Output/
 release/
 releases/
 
@@ -136,6 +144,7 @@ htmlcov/
 .tox/
 .nox/
 coverage.xml
+.hypothesis/
 
 # =========================
 # Type checking / linting
@@ -163,6 +172,7 @@ dmypy.json
 .idea/
 
 *.code-workspace
+.history/
 
 # =========================
 # Windows
@@ -190,8 +200,6 @@ $RECYCLE.BIN/
 
 # =========================
 # Node / Frontend
-# In case we later add a
-# local UI/web assets
 # =========================
 
 node_modules/
@@ -209,7 +217,9 @@ pnpm-debug.log*
 torch_cache/
 
 # Large locally-downloaded models
+
 models/downloaded/
+/yolo26n.pt
 
 # =========================
 # Temporary model/inference files
@@ -218,6 +228,23 @@ models/downloaded/
 *.onnx.tmp
 *.engine
 *.trt
+*.tflite.tmp
+*.task.tmp
+*.pt.tmp
+
+# =========================
+# Local Development Launchers
+# =========================
+
+/launch_proctor.bat
+/register_skolariq_proctor.reg
+/launch_proctor_debug.log
+
+# =========================
+# Generated Project Information
+# =========================
+
+/project-tree.txt
 
 # =========================
 # Misc
@@ -229,5 +256,3 @@ models/downloaded/
 *.swo
 *.tmp
 *.temp
-
-launch_proctor.bat

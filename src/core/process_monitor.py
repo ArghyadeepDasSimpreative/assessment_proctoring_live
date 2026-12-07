@@ -515,6 +515,7 @@
 #         strict_user_process_lockdown=False,
 #         terminate_media_processes=True,
 #         terminate_duplicate_app_instances=True,
+#         frontend_event_callback=None,
 #     ):
 #         self.current_pid = os.getpid()
 
@@ -544,6 +545,17 @@
 #         self.terminate_duplicate_app_instances = bool(terminate_duplicate_app_instances)
 
 #         self.event_callback = event_callback
+
+#         # Optional frontend-safe event callback. Unlike event_callback, this
+#         # callback receives ONLY a human-readable message payload:
+#         # {"message": "..."}
+#         # No PID, executable path, session ID, timestamp, category, or other
+#         # diagnostic information is exposed through this callback.
+#         self.frontend_event_callback = frontend_event_callback
+
+#         self._frontend_event_lock = threading.RLock()
+#         self._frontend_last_message_times = {}
+#         self._frontend_event_cooldown_seconds = 1.5
 
 #         self.kiosk_root_pid = None
 
@@ -1880,7 +1892,14 @@
 #                         require_current_user=True,
 #                     )
 
-#                 if success or not psutil.pid_exists(int(root.pid)):
+#                 final_success = bool(success or not psutil.pid_exists(int(root.pid)))
+
+#                 self._emit_frontend_restricted_result(
+#                     category="browser",
+#                     terminated=final_success,
+#                 )
+
+#                 if final_success:
 #                     terminated_this_pass += 1
 
 #                     result["terminated"].append(dict(item))
@@ -2204,6 +2223,119 @@
 #             "RESTRICTED_PROCESS_DETECTED",
 #         )
 
+#     def _frontend_message_for_restricted_process(
+#         self,
+#         category,
+#         terminated,
+#     ):
+#         """
+#         Build the only process-monitor text intended for the assessment UI.
+
+#         Important privacy/safety rule:
+#         - no PID
+#         - no executable path
+#         - no username
+#         - no process identifier
+#         - no session/exam/schedule identifier
+#         - no timestamp
+#         - no raw diagnostic payload
+#         """
+
+#         category = self._normalize(category)
+
+#         if category == "duplicate_proctor":
+#             subject = "Another Skolariq Proctor instance"
+
+#         elif category == "remote_access":
+#             subject = "A remote-access application"
+
+#         elif category == "screen_sharing":
+#             subject = "A screen-sharing application"
+
+#         elif category == "media":
+#             subject = "A camera, microphone, recording, or media application"
+
+#         elif category == "browser":
+#             subject = "An external browser"
+
+#         else:
+#             subject = "A restricted application"
+
+#         if terminated:
+#             return f"{subject} was detected and closed for exam security."
+
+#         return (
+#             f"{subject} was detected but could not be closed. "
+#             "Please close it before continuing the assessment."
+#         )
+
+#     def _emit_frontend_process_message(
+#         self,
+#         message,
+#     ):
+#         """
+#         Emit a minimal frontend-safe process-monitor event.
+
+#         The callback payload intentionally contains one field only:
+#             {"message": "human readable text"}
+#         """
+
+#         message = str(message or "").strip()
+
+#         if not message or not callable(self.frontend_event_callback):
+#             return False
+
+#         now = time.monotonic()
+
+#         with self._frontend_event_lock:
+#             last_time = self._frontend_last_message_times.get(message)
+
+#             if (
+#                 last_time is not None
+#                 and now - last_time < self._frontend_event_cooldown_seconds
+#             ):
+#                 return False
+
+#             self._frontend_last_message_times[message] = now
+
+#             # Keep the tiny deduplication cache bounded.
+#             if len(self._frontend_last_message_times) > 32:
+#                 cutoff = now - 60.0
+#                 self._frontend_last_message_times = {
+#                     key: value
+#                     for key, value in self._frontend_last_message_times.items()
+#                     if value >= cutoff
+#                 }
+
+#         try:
+#             self.frontend_event_callback(
+#                 {
+#                     "message": message,
+#                 }
+#             )
+
+#             return True
+
+#         except Exception as error:
+#             print(
+#                 "[PROCESS MONITOR] Frontend event callback error:",
+#                 error,
+#             )
+
+#             return False
+
+#     def _emit_frontend_restricted_result(
+#         self,
+#         category,
+#         terminated,
+#     ):
+#         return self._emit_frontend_process_message(
+#             self._frontend_message_for_restricted_process(
+#                 category=category,
+#                 terminated=bool(terminated),
+#             )
+#         )
+
 #     def _terminate_restricted_process(
 #         self,
 #         process,
@@ -2211,29 +2343,57 @@
 #     ):
 #         event_type = self._event_type_for_restricted_category(category)
 
-#         if self.operating_system == self.WINDOWS:
-#             success = self._windows_force_kill_process_tree(
-#                 process=process,
-#                 event_type=event_type,
-#                 require_current_user=True,
-#             )
+#         success = False
 
-#             if not success and psutil.pid_exists(int(process.pid)):
+#         try:
+#             if self.operating_system == self.WINDOWS:
+#                 success = self._windows_force_kill_process_tree(
+#                     process=process,
+#                     event_type=event_type,
+#                     require_current_user=True,
+#                 )
+
+#                 if not success:
+#                     try:
+#                         process_still_exists = psutil.pid_exists(int(process.pid))
+#                     except Exception:
+#                         process_still_exists = False
+
+#                     if process_still_exists:
+#                         success = self._terminate_process_tree(
+#                             process=process,
+#                             event_type=event_type,
+#                             require_current_user=True,
+#                         )
+
+#             else:
 #                 success = self._terminate_process_tree(
 #                     process=process,
 #                     event_type=event_type,
 #                     require_current_user=True,
 #                 )
 
-#             return bool(success)
+#             try:
+#                 process_still_exists = psutil.pid_exists(int(process.pid))
+#             except Exception:
+#                 process_still_exists = False
 
-#         return bool(
-#             self._terminate_process_tree(
-#                 process=process,
-#                 event_type=event_type,
-#                 require_current_user=True,
+#             final_success = bool(success or not process_still_exists)
+
+#             self._emit_frontend_restricted_result(
+#                 category=category,
+#                 terminated=final_success,
 #             )
-#         )
+
+#             return final_success
+
+#         except Exception:
+#             self._emit_frontend_restricted_result(
+#                 category=category,
+#                 terminated=False,
+#             )
+
+#             raise
 
 #     def terminate_targeted_processes_before_exam(
 #         self,
@@ -2629,6 +2789,11 @@
 #                 require_current_user=True,
 #             )
 
+#             self._emit_frontend_restricted_result(
+#                 category="browser",
+#                 terminated=bool(success),
+#             )
+
 #             if success:
 #                 terminated.append(pid)
 
@@ -2871,7 +3036,6 @@ import subprocess
 import threading
 import time
 from datetime import datetime, timezone
-from socket.proctor_socket import ProctorSocket
 
 import psutil
 
@@ -3427,6 +3591,26 @@ class ProcessMonitor:
         self.kiosk_root_pid = None
 
         self.pre_kiosk_browser_root_pids = set()
+
+        # ------------------------------------------------------------------
+        # Preserved launcher browser
+        # ------------------------------------------------------------------
+        # The normal Skolariq browser window that launched the custom
+        # protocol must remain alive while the secure kiosk is running.
+        #
+        # Backward compatibility:
+        # - Existing browser cleanup/lockdown behavior remains unchanged
+        #   when no launcher browser can be identified.
+        # - Existing public method signatures and return values are retained.
+        #
+        # Windows stores both the top-level window handle (HWND) and the
+        # browser root PID. The HWND lets main.py restore/focus the same
+        # browser window after the kiosk closes, while the root PID protects
+        # the entire Chromium/Edge browser tree from accidental termination.
+        self.launcher_browser_root_pid = None
+        self.launcher_browser_hwnd = None
+        self.launcher_browser_process_name = ""
+        self.launcher_browser_window_title = ""
 
         self._stop_event = threading.Event()
 
@@ -4203,6 +4387,504 @@ class ProcessMonitor:
 
         return root
 
+    def _get_preserved_launcher_browser_root_pid(
+        self,
+    ):
+        with self._lock:
+            launcher_root_pid = self.launcher_browser_root_pid
+
+        if launcher_root_pid is None:
+            return None
+
+        try:
+            launcher_root_pid = int(launcher_root_pid)
+
+        except (
+            TypeError,
+            ValueError,
+        ):
+            return None
+
+        if launcher_root_pid <= 0:
+            return None
+
+        if not psutil.pid_exists(launcher_root_pid):
+            return None
+
+        return launcher_root_pid
+
+    def _is_preserved_launcher_browser_process(
+        self,
+        process,
+    ):
+        """
+        Return True when ``process`` belongs to the browser tree that launched
+        Skolariq Proctor.
+
+        This protection is deliberately PID-tree based rather than process-name
+        based. Chromium browsers use many renderer/GPU/network child processes,
+        so protecting only chrome.exe/msedge.exe's root entry is not enough.
+        """
+
+        launcher_root_pid = self._get_preserved_launcher_browser_root_pid()
+
+        if launcher_root_pid is None or process is None:
+            return False
+
+        try:
+            process_pid = int(process.pid)
+
+        except (
+            TypeError,
+            ValueError,
+            AttributeError,
+        ):
+            return False
+
+        if process_pid == launcher_root_pid:
+            return True
+
+        return self._is_descendant_of(
+            process,
+            launcher_root_pid,
+        )
+
+    def _windows_get_browser_window_candidates(
+        self,
+        browser_root_pids=None,
+    ):
+        """
+        Return visible top-level Windows browser windows.
+
+        No third-party Windows package is required; this uses ctypes only.
+        Each result contains HWND, owning PID, browser root PID and title.
+        """
+
+        if self.operating_system != self.WINDOWS:
+            return []
+
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+
+        except Exception as error:
+            print(
+                "[PROCESS MONITOR] Unable to access Windows window APIs:",
+                error,
+            )
+
+            return []
+
+        allowed_root_pids = None
+
+        if browser_root_pids is not None:
+            try:
+                allowed_root_pids = {
+                    int(pid) for pid in browser_root_pids if int(pid) > 0
+                }
+
+            except Exception:
+                allowed_root_pids = set()
+
+        candidates = []
+
+        try:
+            foreground_hwnd = int(user32.GetForegroundWindow() or 0)
+
+        except Exception:
+            foreground_hwnd = 0
+
+        EnumWindowsProc = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            wintypes.HWND,
+            wintypes.LPARAM,
+        )
+
+        @EnumWindowsProc
+        def enum_callback(
+            hwnd,
+            _lparam,
+        ):
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+
+                title_length = int(user32.GetWindowTextLengthW(hwnd) or 0)
+
+                if title_length <= 0:
+                    return True
+
+                title_buffer = ctypes.create_unicode_buffer(title_length + 1)
+
+                user32.GetWindowTextW(
+                    hwnd,
+                    title_buffer,
+                    title_length + 1,
+                )
+
+                title = str(title_buffer.value or "").strip()
+
+                if not title:
+                    return True
+
+                owning_pid = wintypes.DWORD(0)
+
+                user32.GetWindowThreadProcessId(
+                    hwnd,
+                    ctypes.byref(owning_pid),
+                )
+
+                pid = int(owning_pid.value or 0)
+
+                if pid <= 0:
+                    return True
+
+                try:
+                    process = psutil.Process(pid)
+
+                except (
+                    psutil.NoSuchProcess,
+                    psutil.AccessDenied,
+                    psutil.ZombieProcess,
+                ):
+                    return True
+
+                process_name = self._safe_process_name(process)
+
+                if not self._is_browser(process_name):
+                    return True
+
+                if not self._is_current_user_process(process):
+                    return True
+
+                root = self._get_browser_root(process)
+
+                if root is None:
+                    root = process
+
+                root_pid = int(root.pid)
+
+                if allowed_root_pids is not None and root_pid not in allowed_root_pids:
+                    return True
+
+                candidates.append(
+                    {
+                        "hwnd": int(hwnd),
+                        "pid": pid,
+                        "root_pid": root_pid,
+                        "process_name": process_name,
+                        "title": title,
+                        "is_foreground": int(hwnd) == foreground_hwnd,
+                    }
+                )
+
+            except Exception:
+                pass
+
+            return True
+
+        try:
+            user32.EnumWindows(
+                enum_callback,
+                0,
+            )
+
+        except Exception as error:
+            print(
+                "[PROCESS MONITOR] Browser window enumeration failed:",
+                error,
+            )
+
+            return []
+
+        return candidates
+
+    def _select_launcher_browser_window(
+        self,
+        browser_root_pids,
+    ):
+        """
+        Pick the browser window that most likely launched the custom protocol.
+
+        Selection order:
+        1. foreground browser window,
+        2. a visible browser window whose title contains "Skolariq",
+        3. when exactly one browser window exists, that window,
+        4. the highest Z-order visible pre-kiosk browser window.
+
+        The final fallback is important on Windows because launching the custom
+        protocol may move foreground focus away from Chrome/Edge before this
+        Python process gets a chance to capture the original launcher window.
+        EnumWindows returns top-level windows in Z-order, so candidates[0] is
+        the safest available approximation of the browser window the student
+        was using immediately before the native proctor took focus.
+        """
+
+        if self.operating_system != self.WINDOWS:
+            return None
+
+        candidates = self._windows_get_browser_window_candidates(
+            browser_root_pids=browser_root_pids,
+        )
+
+        if not candidates:
+            print(
+                "[PROCESS MONITOR] No visible pre-kiosk browser "
+                "window candidate was found."
+            )
+            return None
+
+        foreground_candidates = [
+            item for item in candidates if item.get("is_foreground")
+        ]
+
+        if foreground_candidates:
+            selected = foreground_candidates[0]
+
+            print(
+                "[PROCESS MONITOR] Launcher browser selected "
+                "from current foreground browser "
+                f"| hwnd={selected.get('hwnd')} "
+                f"| root_pid={selected.get('root_pid')} "
+                f"| title={selected.get('title')!r}"
+            )
+
+            return selected
+
+        skolariq_candidates = [
+            item
+            for item in candidates
+            if "skolariq" in self._normalize(item.get("title"))
+        ]
+
+        if len(skolariq_candidates) == 1:
+            selected = skolariq_candidates[0]
+
+            print(
+                "[PROCESS MONITOR] Launcher browser selected "
+                "from Skolariq window title "
+                f"| hwnd={selected.get('hwnd')} "
+                f"| root_pid={selected.get('root_pid')} "
+                f"| title={selected.get('title')!r}"
+            )
+
+            return selected
+
+        if len(candidates) == 1:
+            selected = candidates[0]
+
+            print(
+                "[PROCESS MONITOR] Launcher browser selected "
+                "because only one browser window exists "
+                f"| hwnd={selected.get('hwnd')} "
+                f"| root_pid={selected.get('root_pid')} "
+                f"| title={selected.get('title')!r}"
+            )
+
+            return selected
+
+        if skolariq_candidates:
+            selected = skolariq_candidates[0]
+
+            print(
+                "[PROCESS MONITOR] Launcher browser selected "
+                "from multiple Skolariq browser windows "
+                f"| hwnd={selected.get('hwnd')} "
+                f"| root_pid={selected.get('root_pid')} "
+                f"| title={selected.get('title')!r}"
+            )
+
+            return selected
+
+        selected = candidates[0]
+
+        print(
+            "[PROCESS MONITOR] Launcher browser selected "
+            "using highest Z-order browser fallback "
+            f"| hwnd={selected.get('hwnd')} "
+            f"| root_pid={selected.get('root_pid')} "
+            f"| process={selected.get('process_name') or 'Unknown'} "
+            f"| title={selected.get('title')!r}"
+        )
+
+        return selected
+
+    def get_launcher_browser_info(
+        self,
+    ):
+        """
+        Return a copy of the preserved launcher-browser metadata.
+
+        main.py can safely call this even when no launcher browser was found.
+        """
+
+        with self._lock:
+            return {
+                "root_pid": self.launcher_browser_root_pid,
+                "hwnd": self.launcher_browser_hwnd,
+                "process_name": self.launcher_browser_process_name,
+                "window_title": self.launcher_browser_window_title,
+            }
+
+    def minimize_launcher_browser(
+        self,
+    ):
+        """
+        Minimize the preserved launcher browser without terminating it.
+
+        This is Windows-only. Returning False on another OS preserves previous
+        behavior and keeps this helper safe for cross-platform callers.
+        """
+
+        if self.operating_system != self.WINDOWS:
+            return False
+
+        with self._lock:
+            hwnd = self.launcher_browser_hwnd
+
+        try:
+            hwnd = int(hwnd or 0)
+
+        except (
+            TypeError,
+            ValueError,
+        ):
+            hwnd = 0
+
+        if hwnd <= 0:
+            return False
+
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+
+            if not user32.IsWindow(hwnd):
+                return False
+
+            # SW_MINIMIZE = 6
+            user32.ShowWindow(
+                hwnd,
+                6,
+            )
+
+            print(
+                "[PROCESS MONITOR] Preserved launcher browser minimized "
+                f"| hwnd={hwnd}"
+            )
+
+            return True
+
+        except Exception as error:
+            print(
+                "[PROCESS MONITOR] Unable to minimize launcher browser:",
+                error,
+            )
+
+            return False
+
+    def restore_launcher_browser(
+        self,
+    ):
+        """
+        Restore and foreground the same browser window that launched Proctor.
+
+        This does not navigate or open any browser. It only restores/focuses the
+        already-existing window. The already-connected Skolariq launcher tab can
+        then handle its Socket.IO completion event and navigate itself.
+        """
+
+        if self.operating_system != self.WINDOWS:
+            return False
+
+        with self._lock:
+            hwnd = self.launcher_browser_hwnd
+            launcher_root_pid = self.launcher_browser_root_pid
+
+        try:
+            hwnd = int(hwnd or 0)
+
+        except (
+            TypeError,
+            ValueError,
+        ):
+            hwnd = 0
+
+        if hwnd <= 0:
+            return False
+
+        if launcher_root_pid is not None:
+            try:
+                if not psutil.pid_exists(int(launcher_root_pid)):
+                    return False
+
+            except (
+                TypeError,
+                ValueError,
+            ):
+                return False
+
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32
+
+            if not user32.IsWindow(hwnd):
+                return False
+
+            # SW_RESTORE = 9
+            user32.ShowWindow(
+                hwnd,
+                9,
+            )
+
+            try:
+                user32.BringWindowToTop(hwnd)
+
+            except Exception:
+                pass
+
+            try:
+                user32.SetForegroundWindow(hwnd)
+
+            except Exception:
+                pass
+
+            print(
+                "[PROCESS MONITOR] Preserved launcher browser restored "
+                f"| hwnd={hwnd} "
+                f"| root_pid={launcher_root_pid}"
+            )
+
+            return True
+
+        except Exception as error:
+            print(
+                "[PROCESS MONITOR] Unable to restore launcher browser:",
+                error,
+            )
+
+            return False
+
+    def clear_launcher_browser_preservation(
+        self,
+    ):
+        """
+        Forget the launcher-browser exemption.
+
+        Call this only after the proctor session is completely finished.
+        """
+
+        with self._lock:
+            self.launcher_browser_root_pid = None
+            self.launcher_browser_hwnd = None
+            self.launcher_browser_process_name = ""
+            self.launcher_browser_window_title = ""
+
+        return True
+
     def _build_event(
         self,
         event_type,
@@ -4292,6 +4974,14 @@ class ProcessMonitor:
             return False
 
         if self._is_protected_system_process(process):
+            return False
+
+        if self._is_preserved_launcher_browser_process(process):
+            print(
+                "[PROCESS MONITOR] Termination skipped for preserved "
+                f"launcher browser | pid={process.pid}"
+            )
+
             return False
 
         if self._is_kiosk_process(process):
@@ -4526,6 +5216,14 @@ class ProcessMonitor:
         if self._is_protected_system_process(process):
             return False
 
+        if self._is_preserved_launcher_browser_process(process):
+            print(
+                "[PROCESS MONITOR] Native force-kill skipped for preserved "
+                f"launcher browser | pid={process.pid}"
+            )
+
+            return False
+
         if self._process_tree_contains_proctor(process):
             return False
 
@@ -4665,6 +5363,9 @@ class ProcessMonitor:
                     root = process
 
                 if self._process_tree_contains_proctor(root):
+                    continue
+
+                if self._is_preserved_launcher_browser_process(root):
                     continue
 
                 if self._is_kiosk_process(root):
@@ -4829,6 +5530,9 @@ class ProcessMonitor:
             return True
 
         if self._is_protected_system_process(process):
+            return True
+
+        if self._is_preserved_launcher_browser_process(process):
             return True
 
         if self._process_tree_contains_proctor(process):
@@ -5554,6 +6258,19 @@ class ProcessMonitor:
     def capture_pre_kiosk_browser_processes(
         self,
     ):
+        """
+        Capture browser roots that existed before the secure kiosk starts.
+
+        Backward-compatible return value:
+            sorted list of browser root PIDs.
+
+        New behavior on Windows:
+        - Identify the browser window that most likely launched Skolariq Proctor.
+        - Preserve that browser root instead of terminating it.
+        - Store its HWND so main.py can restore/focus that exact existing
+          browser window when the exam completes.
+        """
+
         if not self.supported_os:
             return []
 
@@ -5591,17 +6308,42 @@ class ProcessMonitor:
                 if self._is_kiosk_process(root):
                     continue
 
-                browser_roots.add(root.pid)
+                browser_roots.add(int(root.pid))
 
             except (
                 psutil.NoSuchProcess,
                 psutil.AccessDenied,
                 psutil.ZombieProcess,
+                TypeError,
+                ValueError,
             ):
                 continue
 
+        launcher_window = self._select_launcher_browser_window(
+            browser_root_pids=browser_roots,
+        )
+
         with self._lock:
             self.pre_kiosk_browser_root_pids = set(browser_roots)
+
+            if launcher_window:
+                self.launcher_browser_root_pid = int(launcher_window.get("root_pid"))
+
+                self.launcher_browser_hwnd = int(launcher_window.get("hwnd"))
+
+                self.launcher_browser_process_name = str(
+                    launcher_window.get("process_name") or ""
+                )
+
+                self.launcher_browser_window_title = str(
+                    launcher_window.get("title") or ""
+                )
+
+            else:
+                self.launcher_browser_root_pid = None
+                self.launcher_browser_hwnd = None
+                self.launcher_browser_process_name = ""
+                self.launcher_browser_window_title = ""
 
         print(
             "[PROCESS MONITOR] "
@@ -5609,18 +6351,39 @@ class ProcessMonitor:
             f"{sorted(browser_roots)}"
         )
 
+        if launcher_window:
+            print(
+                "[PROCESS MONITOR] Preserved launcher browser captured "
+                f"| root_pid={launcher_window.get('root_pid')} "
+                f"| hwnd={launcher_window.get('hwnd')} "
+                f"| process={launcher_window.get('process_name') or 'Unknown'}"
+            )
+
+        elif browser_roots:
+            print(
+                "[PROCESS MONITOR] Launcher browser could not be identified "
+                "safely. Existing browser cleanup behavior will remain active."
+            )
+
         return sorted(browser_roots)
 
     def terminate_pre_kiosk_browser_processes(
         self,
     ):
+        """
+        Terminate captured pre-kiosk browser roots except the preserved launcher.
+
+        Existing callers and return value remain unchanged: the returned list
+        contains only PIDs that were actually terminated.
+        """
+
         if not self.supported_os:
             return []
 
         with self._lock:
             kiosk_root_pid = self.kiosk_root_pid
-
             browser_root_pids = list(self.pre_kiosk_browser_root_pids)
+            launcher_root_pid = self.launcher_browser_root_pid
 
         if not kiosk_root_pid:
             print(
@@ -5635,13 +6398,35 @@ class ProcessMonitor:
 
         for pid in browser_root_pids:
             try:
-                process = psutil.Process(pid)
+                normalized_pid = int(pid)
+
+            except (
+                TypeError,
+                ValueError,
+            ):
+                continue
+
+            if launcher_root_pid is not None and normalized_pid == int(
+                launcher_root_pid
+            ):
+                print(
+                    "[PROCESS MONITOR] Preserving launcher browser "
+                    f"| root_pid={normalized_pid}"
+                )
+
+                continue
+
+            try:
+                process = psutil.Process(normalized_pid)
 
             except (
                 psutil.NoSuchProcess,
                 psutil.AccessDenied,
                 psutil.ZombieProcess,
             ):
+                continue
+
+            if self._is_preserved_launcher_browser_process(process):
                 continue
 
             if self._is_kiosk_process(process):
@@ -5662,7 +6447,7 @@ class ProcessMonitor:
             )
 
             if success:
-                terminated.append(pid)
+                terminated.append(normalized_pid)
 
         return terminated
 
@@ -5796,6 +6581,9 @@ class ProcessMonitor:
                         continue
 
                     browser_roots_handled.add(root.pid)
+
+                    if self._is_preserved_launcher_browser_process(root):
+                        continue
 
                     if self._is_kiosk_process(root):
                         continue

@@ -1,4 +1,5 @@
 # import argparse
+# import hashlib
 # import os
 # import sys
 # import time
@@ -8,6 +9,470 @@
 # import threading
 # import webbrowser
 # import subprocess
+# import traceback
+# import faulthandler
+
+# from pathlib import Path
+
+# # -----------------------------------------------------------------------------
+# # Persistent diagnostics
+# # -----------------------------------------------------------------------------
+# # The installed application writes its diagnostic output outside Program Files
+# # so normal users can write logs without administrator privileges.
+# DIAGNOSTIC_LOG_DIRECTORY_NAME = "Skolariq Proctor"
+# DIAGNOSTIC_LOG_FILE_NAME = "proctor.log"
+# _DIAGNOSTIC_LOG_HANDLE = None
+# _DIAGNOSTIC_LOG_LOCK = threading.RLock()
+
+
+# class _PersistentTeeStream:
+#     """Mirror stdout/stderr to the console and the persistent diagnostic log."""
+
+#     def __init__(self, original_stream, log_handle):
+#         self.original_stream = original_stream
+#         self.log_handle = log_handle
+
+#     @property
+#     def encoding(self):
+#         return getattr(self.original_stream, "encoding", "utf-8") or "utf-8"
+
+#     def write(self, data):
+#         if data is None:
+#             return 0
+
+#         text = str(data)
+
+#         with _DIAGNOSTIC_LOG_LOCK:
+#             if self.original_stream is not None:
+#                 try:
+#                     self.original_stream.write(text)
+#                     self.original_stream.flush()
+#                 except Exception:
+#                     pass
+
+#             if self.log_handle is not None:
+#                 try:
+#                     self.log_handle.write(text)
+#                     self.log_handle.flush()
+#                 except Exception:
+#                     pass
+
+#         return len(text)
+
+#     def flush(self):
+#         with _DIAGNOSTIC_LOG_LOCK:
+#             if self.original_stream is not None:
+#                 try:
+#                     self.original_stream.flush()
+#                 except Exception:
+#                     pass
+
+#             if self.log_handle is not None:
+#                 try:
+#                     self.log_handle.flush()
+#                 except Exception:
+#                     pass
+
+#     def isatty(self):
+#         if self.original_stream is None:
+#             return False
+
+#         try:
+#             return bool(self.original_stream.isatty())
+#         except Exception:
+#             return False
+
+
+# def _get_persistent_log_path():
+#     """
+#     Return the diagnostic log path for the current runtime mode.
+
+#     Development/source execution:
+#         <project-root>/logs/proctor.log
+
+#     Frozen/installed execution on Windows:
+#         C:\\ProgramData\\Skolariq Proctor\\logs\\proctor.log
+
+#     This keeps development logs beside the source project while ensuring an
+#     installed application never tries to write inside Program Files.
+#     """
+#     is_frozen_build = bool(
+#         getattr(
+#             sys,
+#             "frozen",
+#             False,
+#         )
+#     )
+
+#     if not is_frozen_build:
+#         try:
+#             project_root = Path(__file__).resolve().parents[1]
+#         except Exception:
+#             project_root = Path.cwd().resolve()
+
+#         return project_root / "logs" / DIAGNOSTIC_LOG_FILE_NAME
+
+#     if os.name == "nt":
+#         program_data = str(
+#             os.environ.get(
+#                 "PROGRAMDATA",
+#                 r"C:\ProgramData",
+#             )
+#             or ""
+#         ).strip()
+
+#         base_directory = Path(program_data or r"C:\ProgramData")
+#     else:
+#         base_directory = Path.home() / ".local" / "share"
+
+#     return (
+#         base_directory
+#         / DIAGNOSTIC_LOG_DIRECTORY_NAME
+#         / "logs"
+#         / DIAGNOSTIC_LOG_FILE_NAME
+#     )
+
+
+# def _install_global_exception_logging():
+#     original_excepthook = sys.excepthook
+
+#     def process_exception_hook(exc_type, exc_value, exc_traceback):
+#         try:
+#             print("\n[UNHANDLED EXCEPTION] Application-level exception:")
+#             traceback.print_exception(
+#                 exc_type,
+#                 exc_value,
+#                 exc_traceback,
+#                 file=sys.stderr,
+#             )
+#         except Exception:
+#             pass
+
+#         if original_excepthook is not None:
+#             try:
+#                 original_excepthook(exc_type, exc_value, exc_traceback)
+#             except Exception:
+#                 pass
+
+#     sys.excepthook = process_exception_hook
+
+#     previous_thread_hook = getattr(threading, "excepthook", None)
+
+#     if previous_thread_hook is not None:
+
+#         def thread_exception_hook(args):
+#             try:
+#                 print(
+#                     "\n[UNHANDLED THREAD EXCEPTION] "
+#                     f"thread={getattr(args.thread, 'name', 'unknown')}"
+#                 )
+#                 traceback.print_exception(
+#                     args.exc_type,
+#                     args.exc_value,
+#                     args.exc_traceback,
+#                     file=sys.stderr,
+#                 )
+#             except Exception:
+#                 pass
+
+#             try:
+#                 previous_thread_hook(args)
+#             except Exception:
+#                 pass
+
+#         threading.excepthook = thread_exception_hook
+
+
+# def initialize_persistent_diagnostics():
+#     """
+#     Start persistent diagnostics before environment/model initialization.
+
+#     Development/source location:
+#         <project-root>\\logs\\proctor.log
+
+#     Frozen/installed Windows location:
+#         C:\\ProgramData\\Skolariq Proctor\\logs\\proctor.log
+
+#     If the selected location cannot be written for an unexpected reason,
+#     logging falls back to the user's temporary directory instead of blocking
+#     the exam.
+#     """
+#     global _DIAGNOSTIC_LOG_HANDLE
+
+#     original_stdout = sys.stdout
+#     original_stderr = sys.stderr
+
+#     try:
+#         log_path = _get_persistent_log_path()
+#         log_path.parent.mkdir(parents=True, exist_ok=True)
+
+#         _DIAGNOSTIC_LOG_HANDLE = log_path.open(
+#             "a",
+#             encoding="utf-8",
+#             buffering=1,
+#         )
+
+#     except Exception as primary_error:
+#         try:
+#             fallback_directory = (
+#                 Path(tempfile.gettempdir()) / DIAGNOSTIC_LOG_DIRECTORY_NAME / "logs"
+#             )
+#             fallback_directory.mkdir(parents=True, exist_ok=True)
+#             log_path = fallback_directory / DIAGNOSTIC_LOG_FILE_NAME
+
+#             _DIAGNOSTIC_LOG_HANDLE = log_path.open(
+#                 "a",
+#                 encoding="utf-8",
+#                 buffering=1,
+#             )
+
+#             if original_stderr is not None:
+#                 original_stderr.write(
+#                     "[DIAGNOSTICS] ProgramData log initialization failed; "
+#                     f"using fallback path. error={primary_error}\n"
+#                 )
+#                 original_stderr.flush()
+
+#         except Exception as fallback_error:
+#             if original_stderr is not None:
+#                 try:
+#                     original_stderr.write(
+#                         "[DIAGNOSTICS] Persistent logging unavailable. "
+#                         f"primary_error={primary_error} "
+#                         f"fallback_error={fallback_error}\n"
+#                     )
+#                     original_stderr.flush()
+#                 except Exception:
+#                     pass
+
+#             return None
+
+#     sys.stdout = _PersistentTeeStream(original_stdout, _DIAGNOSTIC_LOG_HANDLE)
+#     sys.stderr = _PersistentTeeStream(original_stderr, _DIAGNOSTIC_LOG_HANDLE)
+
+#     _install_global_exception_logging()
+
+#     try:
+#         faulthandler.enable(
+#             file=_DIAGNOSTIC_LOG_HANDLE,
+#             all_threads=True,
+#         )
+#     except Exception as error:
+#         print(f"[DIAGNOSTICS] Native crash handler could not be enabled: {error}")
+
+#     print()
+#     print("=" * 78)
+#     print(
+#         "[DIAGNOSTICS] Skolariq Proctor session started "
+#         f"| utc={datetime.now(timezone.utc).isoformat() if 'datetime' in globals() else time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
+#         f"| pid={os.getpid()} "
+#         f"| frozen={bool(getattr(sys, 'frozen', False))}"
+#     )
+#     print(f"[DIAGNOSTICS] Persistent log: {log_path}")
+#     print("=" * 78)
+
+#     return log_path
+
+
+# PERSISTENT_DIAGNOSTIC_LOG_PATH = initialize_persistent_diagnostics()
+
+
+# def _load_runtime_environment():
+#     """
+#     Select and load the correct environment file before importing any
+#     project module that may read configuration.
+
+#     Development/source execution:
+#         .env
+
+#     Packaged/frozen execution (PyInstaller, installer build, etc.):
+#         .env.prod
+
+#     Backward compatibility:
+#     - Local source runs continue to use .env automatically.
+#     - If the selected file does not exist, startup continues and the
+#       existing process/system environment remains available.
+#     - Existing environment variables can still be used by the app.
+#     """
+
+#     is_frozen_build = bool(
+#         getattr(
+#             sys,
+#             "frozen",
+#             False,
+#         )
+#     )
+
+#     env_filename = ".env.prod" if is_frozen_build else ".env"
+
+#     candidate_directories = []
+
+#     if is_frozen_build:
+#         try:
+#             candidate_directories.append(Path(sys.executable).resolve().parent)
+#         except Exception:
+#             pass
+
+#         bundle_directory = getattr(
+#             sys,
+#             "_MEIPASS",
+#             None,
+#         )
+
+#         if bundle_directory:
+#             try:
+#                 candidate_directories.append(Path(bundle_directory).resolve())
+#             except Exception:
+#                 pass
+
+#     try:
+#         candidate_directories.append(Path(__file__).resolve().parents[1])
+#     except Exception:
+#         pass
+
+#     try:
+#         candidate_directories.append(Path.cwd())
+#     except Exception:
+#         pass
+
+#     unique_directories = []
+
+#     for directory in candidate_directories:
+#         if directory is None:
+#             continue
+
+#         try:
+#             normalized_directory = directory.resolve()
+#         except Exception:
+#             normalized_directory = directory
+
+#         if normalized_directory not in unique_directories:
+#             unique_directories.append(normalized_directory)
+
+#     selected_env_path = None
+
+#     for directory in unique_directories:
+#         candidate_path = directory / env_filename
+
+#         if candidate_path.is_file():
+#             selected_env_path = candidate_path
+
+#             break
+
+#     if selected_env_path is None:
+#         os.environ.setdefault(
+#             "APP_ENV",
+#             ("production" if is_frozen_build else "development"),
+#         )
+
+#         os.environ.setdefault(
+#             "PROCTOR_PROTOCOL_SCHEME",
+#             ("skolariq-prod-proctor" if is_frozen_build else "skolariq-proctor"),
+#         )
+
+#         os.environ["SKOLARIQ_ENV_FILE"] = env_filename
+
+#         print(
+#             "[CONFIG] Environment file not found. "
+#             f"Expected {env_filename}. "
+#             "Using process environment/defaults."
+#         )
+
+#         return {
+#             "is_frozen_build": is_frozen_build,
+#             "env_filename": env_filename,
+#             "env_path": None,
+#         }
+
+#     loaded_with_python_dotenv = False
+
+#     try:
+#         from dotenv import load_dotenv
+
+#         load_dotenv(
+#             dotenv_path=selected_env_path,
+#             override=True,
+#         )
+
+#         loaded_with_python_dotenv = True
+
+#     except Exception:
+#         loaded_with_python_dotenv = False
+
+#     if not loaded_with_python_dotenv:
+#         try:
+#             with selected_env_path.open(
+#                 "r",
+#                 encoding="utf-8",
+#             ) as env_file:
+
+#                 for raw_line in env_file:
+#                     line = raw_line.strip()
+
+#                     if not line or line.startswith("#") or "=" not in line:
+#                         continue
+
+#                     if line.startswith("export "):
+#                         line = line[7:].strip()
+
+#                     key, value = line.split(
+#                         "=",
+#                         1,
+#                     )
+
+#                     key = key.strip()
+
+#                     value = value.strip()
+
+#                     if not key:
+#                         continue
+
+#                     if (
+#                         len(value) >= 2
+#                         and value[0] == value[-1]
+#                         and value[0]
+#                         in {
+#                             '"',
+#                             "'",
+#                         }
+#                     ):
+#                         value = value[1:-1]
+
+#                     os.environ[key] = value
+
+#         except Exception as error:
+#             print("[CONFIG] Unable to load " f"{selected_env_path}: " f"{error}")
+
+#     os.environ["SKOLARIQ_ENV_FILE"] = str(selected_env_path)
+
+#     os.environ.setdefault(
+#         "APP_ENV",
+#         ("production" if is_frozen_build else "development"),
+#     )
+
+#     os.environ.setdefault(
+#         "PROCTOR_PROTOCOL_SCHEME",
+#         ("skolariq-prod-proctor" if is_frozen_build else "skolariq-proctor"),
+#     )
+
+#     print(
+#         "[CONFIG] Runtime mode:",
+#         ("production" if is_frozen_build else "development"),
+#     )
+
+#     print(
+#         "[CONFIG] Environment loaded from:",
+#         selected_env_path,
+#     )
+
+#     return {
+#         "is_frozen_build": is_frozen_build,
+#         "env_filename": env_filename,
+#         "env_path": str(selected_env_path),
+#     }
+
+
+# RUNTIME_ENVIRONMENT = _load_runtime_environment()
 
 # try:
 #     import psutil
@@ -109,7 +574,19 @@
 #     ProctoringAPI,
 # )
 
-# PROTOCOL_SCHEME = "skolariq-proctor"
+# PROTOCOL_SCHEME = (
+#     str(
+#         os.getenv(
+#             "PROCTOR_PROTOCOL_SCHEME",
+#             getattr(
+#                 settings,
+#                 "PROCTOR_PROTOCOL_SCHEME",
+#                 "skolariq-proctor",
+#             ),
+#         )
+#     ).strip()
+#     or "skolariq-proctor"
+# )
 
 # LAUNCH_ACTION = "launch"
 
@@ -128,6 +605,584 @@
 # FINAL_EVIDENCE_RETRY_DELAY_SECONDS = 2.0
 
 # PREVIOUS_PROCTOR_INSTANCE_SHUTDOWN_TIMEOUT_SECONDS = 4.0
+
+# # Production model contract.
+# #
+# # main.py deliberately uses only these four external vision model files.
+# # Older/test assets such as YuNet, MobileNet, yolo26n.onnx and yolo26n.pt are
+# # not part of the production pipeline and are not used as fallbacks here.
+# REQUIRED_PRODUCTION_MODEL_FILES = {
+#     "face_detector": Path("src") / "models" / "blaze_face_short_range.tflite",
+#     "face_landmarker": Path("models") / "face_landmarker.task",
+#     "pose_landmarker": Path("models") / "pose_landmarker.task",
+#     "object_detector": Path("models") / "yolov8n.onnx",
+# }
+
+# REQUIRED_PRODUCTION_MODEL_SHA256 = {
+#     "face_detector": (
+#         "B4578F35940BF5A1A655214A1CCE5CAB13EBA73C1297CD78E1A04C2380B0152F"
+#     ),
+#     "face_landmarker": (
+#         "64184E229B263107BC2B804C6625DB1341FF2BB731874B0BCC2FE6544E0BC9FF"
+#     ),
+#     "pose_landmarker": (
+#         "5134A3AAD27A58B93DA0088D431F366DA362B44E3CCFBE3462B3827A839011B1"
+#     ),
+#     "object_detector": (
+#         "B2BC52F40E8E1C532427D5BDE3575A5D5B571B739FAB2C6DF443733ED1589CBD"
+#     ),
+# }
+
+# MODEL_VALIDATION_FRONTEND_MESSAGE = (
+#     "Skolariq Proctor could not verify the required application files. "
+#     "Please reinstall the application or contact support."
+# )
+
+
+# def get_runtime_resource_root():
+#     """
+#     Return the root that contains packaged/source application resources.
+
+#     Development:
+#         <project-root>/
+
+#     PyInstaller onedir:
+#         <installed-app>/_internal/
+#     """
+
+#     is_frozen = bool(
+#         getattr(
+#             sys,
+#             "frozen",
+#             False,
+#         )
+#     )
+
+#     if is_frozen:
+#         bundle_directory = getattr(
+#             sys,
+#             "_MEIPASS",
+#             None,
+#         )
+
+#         if bundle_directory:
+#             return Path(bundle_directory).resolve()
+
+#         return Path(sys.executable).resolve().parent
+
+#     try:
+#         return Path(__file__).resolve().parents[1]
+
+#     except Exception:
+#         return Path.cwd().resolve()
+
+
+# def get_required_production_model_paths():
+#     resource_root = get_runtime_resource_root()
+
+#     return {
+#         key: (resource_root / relative_path).resolve()
+#         for key, relative_path in REQUIRED_PRODUCTION_MODEL_FILES.items()
+#     }
+
+
+# def calculate_file_sha256(
+#     file_path,
+#     chunk_size=1024 * 1024,
+# ):
+#     """
+#     Calculate the complete SHA-256 fingerprint of a file.
+
+#     The file is read in chunks instead of being loaded completely into RAM.
+#     This keeps startup memory usage small even for larger model files.
+#     """
+
+#     digest = hashlib.sha256()
+
+#     with Path(file_path).open("rb") as file_handle:
+
+#         while True:
+#             chunk = file_handle.read(chunk_size)
+
+#             if not chunk:
+#                 break
+
+#             digest.update(chunk)
+
+#     return digest.hexdigest().upper()
+
+
+# def validate_required_production_models():
+#     """
+#     Validate every external model required by the production pipeline.
+
+#     Startup is allowed only when each required model:
+
+#     1. Exists.
+#     2. Is a regular file.
+#     3. Contains data.
+#     4. Has the exact approved SHA-256 fingerprint.
+
+#     This detects:
+
+#     - deleted model files;
+#     - empty replacement files;
+#     - corrupted model files;
+#     - modified model files;
+#     - another file renamed to the expected filename;
+#     - another version of the model being substituted.
+
+#     Returns:
+#         (
+#             is_valid,
+#             model_paths,
+#             invalid_models,
+#         )
+#     """
+
+#     model_paths = get_required_production_model_paths()
+
+#     invalid_models = []
+
+#     for (
+#         model_key,
+#         model_path,
+#     ) in model_paths.items():
+
+#         expected_hash = (
+#             str(
+#                 REQUIRED_PRODUCTION_MODEL_SHA256.get(
+#                     model_key,
+#                     "",
+#                 )
+#                 or ""
+#             )
+#             .strip()
+#             .upper()
+#         )
+
+#         failure_reason = None
+
+#         actual_hash = None
+
+#         file_size = None
+
+#         try:
+#             if not model_path.is_file():
+#                 failure_reason = "MISSING"
+
+#             else:
+#                 file_size = int(model_path.stat().st_size)
+
+#                 if file_size <= 0:
+#                     failure_reason = "EMPTY"
+
+#                 elif not expected_hash:
+#                     failure_reason = "EXPECTED_HASH_MISSING"
+
+#                 else:
+#                     actual_hash = calculate_file_sha256(model_path)
+
+#                     if actual_hash != expected_hash:
+#                         failure_reason = "HASH_MISMATCH"
+
+#         except Exception as error:
+#             failure_reason = "VALIDATION_ERROR"
+
+#             print(
+#                 "[MODEL VALIDATION] "
+#                 "Model validation exception "
+#                 f"| key={model_key} "
+#                 f"| path={model_path} "
+#                 f"| error={error}"
+#             )
+
+#         if failure_reason is None:
+#             print(
+#                 "[MODEL VALIDATION] VERIFIED "
+#                 f"| key={model_key} "
+#                 f"| path={model_path} "
+#                 f"| size={file_size} "
+#                 f"| sha256={actual_hash}"
+#             )
+
+#         if failure_reason is not None:
+#             print(
+#                 "[MODEL VALIDATION] FAILED "
+#                 f"| key={model_key} "
+#                 f"| reason={failure_reason} "
+#                 f"| path={model_path} "
+#                 f"| size={file_size} "
+#                 f"| expected_sha256={expected_hash or None} "
+#                 f"| actual_sha256={actual_hash}"
+#             )
+
+#             invalid_models.append(
+#                 {
+#                     "key": model_key,
+#                     "path": model_path,
+#                     "reason": failure_reason,
+#                     "size": file_size,
+#                     "expected_sha256": expected_hash or None,
+#                     "actual_sha256": actual_hash,
+#                 }
+#             )
+
+#     return (
+#         len(invalid_models) == 0,
+#         model_paths,
+#         invalid_models,
+#     )
+
+
+# def emit_startup_model_validation_error(session):
+#     """
+#     Best-effort frontend notification for a model-integrity startup failure.
+
+#     The existing proctor-process-monitor-event path is intentionally reused so
+#     current frontend/server builds that already display sanitized native-client
+#     messages remain backward compatible. Only the human-readable message is
+#     emitted; model names/paths are never sent to the frontend.
+#     """
+
+#     if not isinstance(session, dict):
+#         return False
+
+#     socket_client = None
+
+#     try:
+#         socket_client = ProctorSocketClient(
+#             server_url=get_socket_server_url(),
+#             token=session.get("raw_token"),
+#             proctor_session_id=session["proctor_session_id"],
+#             test_id=session["test_id"],
+#             schedule_id=session["schedule_id"],
+#         )
+
+#         socket_client.start_background()
+
+#         deadline = time.monotonic() + 5.0
+
+#         while time.monotonic() < deadline:
+#             sio_client = getattr(
+#                 socket_client,
+#                 "sio",
+#                 None,
+#             )
+
+#             connected = bool(
+#                 sio_client is not None
+#                 and getattr(
+#                     sio_client,
+#                     "connected",
+#                     False,
+#                 )
+#             )
+
+#             joined_room = bool(
+#                 getattr(
+#                     socket_client,
+#                     "joined_room",
+#                     False,
+#                 )
+#             )
+
+#             if connected and joined_room:
+#                 notify_integrity_error = getattr(
+#                     socket_client,
+#                     "notify_application_integrity_error",
+#                     None,
+#                 )
+
+#                 if callable(notify_integrity_error):
+#                     emitted = notify_integrity_error(MODEL_VALIDATION_FRONTEND_MESSAGE)
+#                 else:
+#                     # Backward compatibility with older socket clients that do
+#                     # not yet expose the dedicated integrity-error helper.
+#                     emitted = emit_process_monitor_frontend_event(
+#                         socket_client=socket_client,
+#                         payload={
+#                             "message": MODEL_VALIDATION_FRONTEND_MESSAGE,
+#                         },
+#                     )
+
+#                 if emitted:
+#                     # Give the Socket.IO client a brief opportunity to flush the
+#                     # outbound packet before this short-lived startup socket closes.
+#                     time.sleep(0.25)
+
+#                 return bool(emitted)
+
+#             time.sleep(0.10)
+
+#         print(
+#             "[MODEL VALIDATION] Frontend notification could not be delivered "
+#             "before the startup socket timeout."
+#         )
+
+#         return False
+
+#     except Exception as error:
+#         print(
+#             "[MODEL VALIDATION] Frontend notification error:",
+#             error,
+#         )
+
+#         return False
+
+#     finally:
+#         if socket_client is not None:
+#             try:
+#                 socket_client.disconnect()
+#             except Exception:
+#                 pass
+
+
+# STARTUP_STATUS_EVENT_NAME = "proctor-startup-status"
+
+
+# def _get_startup_status_message(payload):
+#     if isinstance(payload, dict):
+#         message = payload.get("message")
+#     else:
+#         message = payload
+
+#     message = str(message or "").strip()
+#     return message or None
+
+
+# def emit_startup_status_event(socket_client, payload):
+#     """
+#     Emit one intentionally simple, human-readable startup status message.
+
+#     No token, model name/path, PID, process name, internal exception, or other
+#     diagnostic metadata is included in this event. Console diagnostics remain
+#     unchanged and are deliberately separate from the frontend status feed.
+#     """
+
+#     message = _get_startup_status_message(payload)
+
+#     if not message or socket_client is None:
+#         return False
+
+#     sio_client = getattr(socket_client, "sio", None)
+
+#     if sio_client is None or not getattr(sio_client, "connected", False):
+#         return False
+
+#     if not bool(getattr(socket_client, "joined_room", False)):
+#         return False
+
+#     notify = getattr(socket_client, "notify_startup_status", None)
+#     if callable(notify):
+#         return bool(notify(message))
+
+#     generic_emit = getattr(socket_client, "_emit_proctor_event", None)
+
+#     if callable(generic_emit):
+#         return bool(
+#             generic_emit(
+#                 event_name=STARTUP_STATUS_EVENT_NAME,
+#                 payload={"message": message},
+#                 log_label="STARTUP STATUS",
+#             )
+#         )
+
+#     # Backward compatibility with an older ProctorSocketClient implementation.
+#     try:
+#         sio_client.emit(
+#             STARTUP_STATUS_EVENT_NAME,
+#             {
+#                 "proctor_session_id": str(
+#                     getattr(socket_client, "proctor_session_id", "")
+#                 ),
+#                 "test_id": int(getattr(socket_client, "test_id")),
+#                 "schedule_id": int(getattr(socket_client, "schedule_id")),
+#                 "message": message,
+#             },
+#         )
+#         return True
+#     except Exception as error:
+#         print(
+#             "[STARTUP STATUS][SOCKET] Frontend status emit failed:",
+#             error,
+#         )
+#         return False
+
+
+# def queue_startup_status(status_queue, message):
+#     """Queue a frontend-safe startup message until the socket room is ready."""
+
+#     message = _get_startup_status_message(message)
+
+#     if not message or status_queue is None:
+#         return False
+
+#     try:
+#         status_queue.put({"message": message})
+#         return True
+#     except Exception:
+#         return False
+
+
+# def emit_or_queue_startup_status(status_queue, socket_client, message):
+#     """
+#     Emit immediately when possible; otherwise preserve the message for the
+#     startup flush that runs after the secure proctor socket joins its room.
+#     """
+
+#     if emit_startup_status_event(socket_client, message):
+#         return True
+
+#     return queue_startup_status(status_queue, message)
+
+
+# def flush_startup_status_queue(status_queue, socket_client, timeout=5.0):
+#     """
+#     Deliver startup messages accumulated before Socket.IO became available.
+
+#     This waits only for the already-starting socket client to connect and join
+#     its authenticated proctor room. If that does not happen, messages remain
+#     queued and normal startup error handling continues unchanged.
+#     """
+
+#     if status_queue is None or socket_client is None:
+#         return False
+
+#     deadline = time.monotonic() + max(0.0, float(timeout))
+
+#     while time.monotonic() < deadline:
+#         sio_client = getattr(socket_client, "sio", None)
+
+#         if (
+#             sio_client is not None
+#             and getattr(sio_client, "connected", False)
+#             and bool(getattr(socket_client, "joined_room", False))
+#         ):
+#             break
+
+#         time.sleep(0.05)
+#     else:
+#         return False
+
+#     delivered_any = False
+
+#     while True:
+#         try:
+#             payload = status_queue.get_nowait()
+#         except queue.Empty:
+#             break
+#         except Exception:
+#             break
+
+#         if emit_startup_status_event(socket_client, payload):
+#             delivered_any = True
+#             continue
+
+#         # Preserve the current message if delivery unexpectedly becomes
+#         # unavailable (for example, a reconnect occurs during the flush).
+#         try:
+#             status_queue.put(payload)
+#         except Exception:
+#             pass
+
+#         break
+
+#     return delivered_any
+
+
+# def start_startup_status_forwarder(status_queue, socket_client):
+#     """Send startup events in FIFO order, retaining unsent messages on reconnect."""
+#     stop_event = threading.Event()
+
+#     def worker():
+#         pending = None
+#         status_sent = False
+#         ever_joined = False
+#         next_retry = time.monotonic() + 2.0
+#         retries = 0
+#         while not stop_event.is_set():
+#             if pending is None:
+#                 try:
+#                     pending = status_queue.get(timeout=0.2)
+#                     status_sent = False
+#                 except queue.Empty:
+#                     continue
+
+#             sio = getattr(socket_client, "sio", None)
+#             joined = bool(
+#                 getattr(sio, "connected", False)
+#                 and getattr(socket_client, "joined_room", False)
+#             )
+#             ever_joined = ever_joined or joined
+#             # Socket.IO handles reconnects after a successful connection. Its
+#             # initial failed connect may need an explicit retry, however.
+#             if (
+#                 not ever_joined
+#                 and not joined
+#                 and retries < 3
+#                 and time.monotonic() >= next_retry
+#             ):
+#                 connection_thread = getattr(socket_client, "connection_thread", None)
+#                 reconnect_task = getattr(sio, "_reconnect_task", None)
+#                 engine_state = getattr(
+#                     getattr(sio, "eio", None), "state", "disconnected"
+#                 )
+#                 if (
+#                     not getattr(sio, "connected", False)
+#                     and engine_state == "disconnected"
+#                     and not (connection_thread and connection_thread.is_alive())
+#                     and not (reconnect_task and reconnect_task.is_alive())
+#                 ):
+#                     try:
+#                         socket_client.start_background()
+#                         retries += 1
+#                     except Exception as error:
+#                         print("[STARTUP STATUS] Connection retry failed:", error)
+#                         retries += 1
+#                 next_retry = time.monotonic() + 2.0
+
+#             try:
+#                 if not status_sent:
+#                     status_sent = emit_startup_status_event(socket_client, pending)
+#                 delivered = status_sent
+#                 # Preserve the older process-monitor event contract too. The
+#                 # extra flag exists only in this local queue, never on the wire.
+#                 if delivered and pending.get("legacy_process_notice"):
+#                     delivered = emit_process_monitor_frontend_event(
+#                         socket_client, pending
+#                     )
+#             except Exception as error:
+#                 print("[STARTUP STATUS] Delivery failed:", error)
+#                 delivered = False
+
+#             if delivered:
+#                 finished = (
+#                     _get_startup_status_message(pending)
+#                     == "Secure assessment environment is ready."
+#                 )
+#                 status_queue.task_done()
+#                 pending = None
+#                 if finished:
+#                     return
+#             else:
+#                 stop_event.wait(0.2)
+
+#     thread = threading.Thread(target=worker, name="SkolariqStartupStatus", daemon=True)
+#     thread.start()
+#     return stop_event, thread
+
+
+# def stop_startup_status_forwarder(status_queue, forwarder, drain_timeout=2.0):
+#     if forwarder is None:
+#         return
+#     stop_event, thread = forwarder
+#     deadline = time.monotonic() + drain_timeout
+#     while status_queue.unfinished_tasks and time.monotonic() < deadline:
+#         time.sleep(0.05)
+#     stop_event.set()
+#     thread.join(timeout=1.0)
+
 
 # # Voice detection/incident behavior.
 # # Keep production behavior aligned with the validated test_v2 flow:
@@ -1540,13 +2595,15 @@
 #     return not psutil.pid_exists(pid)
 
 
-# def terminate_previous_proctor_instances():
+# def terminate_previous_proctor_instances(startup_status_callback=None):
 #     """
 #     A valid new launch supersedes any stale instance of this same application.
 
 #     Unrelated Python/backend processes are deliberately ignored.
 #     """
+#     report = startup_status_callback or (lambda message: None)
 #     if psutil is None:
+#         report("Previous application check is unavailable on this device.")
 #         print(
 #             "[PROCTOR][DUPLICATE CLEANUP] psutil unavailable; "
 #             "skipping stale-instance cleanup."
@@ -1573,6 +2630,7 @@
 
 #     if not candidates:
 #         print("[PROCTOR][DUPLICATE CLEANUP] No previous proctor instance found.")
+#         report("No previous proctor application session was found.")
 #         return []
 
 #     terminated_pids = []
@@ -1593,13 +2651,16 @@
 #             f"| process={process_name} | pid={pid}"
 #         )
 
+#         report("An earlier proctor application instance was detected. Closing it...")
 #         if _force_terminate_previous_proctor(process):
 #             terminated_pids.append(pid)
+#             report("Earlier proctor application instance closed successfully.")
 #             print(
 #                 "[PROCTOR][DUPLICATE CLEANUP] Previous instance terminated "
 #                 f"| pid={pid}"
 #             )
 #         else:
+#             report("An earlier application instance could not be fully closed.")
 #             print(
 #                 "[PROCTOR][DUPLICATE CLEANUP] Warning: previous instance could "
 #                 f"not be fully terminated | pid={pid}. Startup will continue."
@@ -2002,6 +3063,7 @@
 # def activate_process_monitor(
 #     process_monitor,
 #     kiosk_process,
+#     startup_status_callback=None,
 # ):
 #     """
 #     Protect the kiosk process tree and start continuous targeted monitoring.
@@ -2012,12 +3074,15 @@
 #     apps, and duplicate proctor instances) without repeatedly sweeping every
 #     current-user process.
 #     """
+#     report = startup_status_callback or (lambda message: None)
 #     if process_monitor is None:
+#         report("Continuous application monitoring is unavailable.")
 #         return False
 
 #     kiosk_pid = get_process_pid(kiosk_process)
 
 #     if kiosk_pid is None:
+#         report("Extra browser cleanup could not be verified yet.")
 #         print(
 #             "[PROCESS MONITOR] Kiosk PID is unavailable. "
 #             "External-browser termination will remain disabled until a "
@@ -2053,37 +3118,51 @@
 #             kiosk_pid = None
 
 #     if kiosk_pid is not None:
+#         report("Checking for extra browser sessions...")
 #         try:
 #             terminated_browser_pids = (
 #                 process_monitor.terminate_pre_kiosk_browser_processes()
 #             )
 
 #             if terminated_browser_pids:
+#                 report("Extra browser sessions detected and closed successfully.")
 #                 print(
 #                     "[PROCESS MONITOR] Pre-existing browser sessions terminated. "
 #                     f"Root PIDs={terminated_browser_pids}"
 #                 )
 
 #             else:
+#                 report("No extra browser sessions required closure.")
 #                 print(
 #                     "[PROCESS MONITOR] No pre-existing browser session "
 #                     "required termination."
 #                 )
 
 #         except Exception as error:
+#             report("Extra browser cleanup could not be fully verified.")
 #             print(
 #                 "[PROCESS MONITOR] Failed to terminate "
 #                 "pre-existing browser sessions:",
 #                 error,
 #             )
 
+#         # The updated ProcessMonitor preserves the browser window that launched
+#         # Skolariq Proctor while terminating all other external browsers. Hide
+#         # that preserved normal browser behind the secure kiosk for the exam.
+#         minimize_preserved_launcher_browser(process_monitor)
+
+#     report(
+#         "Starting continuous checks for restricted browsers, remote access and screen-sharing applications..."
+#     )
 #     try:
 #         started = process_monitor.start()
 
 #         if started:
+#             report("Continuous application monitoring is active.")
 #             print("[PROCESS MONITOR] Continuous targeted process monitoring started.")
 
 #         else:
+#             report("Continuous monitoring did not confirm a new start.")
 #             print(
 #                 "[PROCESS MONITOR] Continuous monitor was already active "
 #                 "or could not be started."
@@ -2092,6 +3171,7 @@
 #         return bool(started)
 
 #     except Exception as error:
+#         report("Continuous application monitoring could not be started.")
 #         print(
 #             "[PROCESS MONITOR] Failed to start continuous monitoring:",
 #             error,
@@ -2118,12 +3198,125 @@
 #         )
 
 
+# def minimize_preserved_launcher_browser(
+#     process_monitor,
+# ):
+#     """
+#     Best-effort minimize of the normal browser window that launched Proctor.
+
+#     Backward compatibility:
+#     - Older ProcessMonitor builds that do not expose the new launcher-browser
+#       methods continue to work unchanged.
+#     - Failure to identify/minimize the launcher browser never blocks exam startup.
+#     """
+
+#     if process_monitor is None:
+#         return False
+
+#     minimize_launcher_browser = getattr(
+#         process_monitor,
+#         "minimize_launcher_browser",
+#         None,
+#     )
+
+#     if not callable(minimize_launcher_browser):
+#         print(
+#             "[PROCESS MONITOR] Launcher-browser minimization is unavailable "
+#             "in this ProcessMonitor build."
+#         )
+
+#         return False
+
+#     try:
+#         minimized = bool(minimize_launcher_browser())
+
+#         if minimized:
+#             print(
+#                 "[PROCESS MONITOR] Preserved launcher browser minimized "
+#                 "for the secure assessment."
+#             )
+
+#         else:
+#             print(
+#                 "[PROCESS MONITOR] Preserved launcher browser was not minimized. "
+#                 "Secure kiosk startup will continue."
+#             )
+
+#         return minimized
+
+#     except Exception as error:
+#         print(
+#             "[PROCESS MONITOR] Unable to minimize preserved launcher browser:",
+#             error,
+#         )
+
+#         return False
+
+
+# def restore_preserved_launcher_browser(
+#     process_monitor,
+# ):
+#     """
+#     Best-effort restore/focus of the exact normal browser window that launched
+#     Skolariq Proctor.
+
+#     Important:
+#     - This never opens a new browser.
+#     - This never creates a new tab.
+#     - Navigation remains the responsibility of the already-running Skolariq tab.
+#     - Older ProcessMonitor builds remain supported.
+#     """
+
+#     if process_monitor is None:
+#         return False
+
+#     restore_launcher_browser = getattr(
+#         process_monitor,
+#         "restore_launcher_browser",
+#         None,
+#     )
+
+#     if not callable(restore_launcher_browser):
+#         print(
+#             "[PROCESS MONITOR] Launcher-browser restoration is unavailable "
+#             "in this ProcessMonitor build."
+#         )
+
+#         return False
+
+#     try:
+#         restored = bool(restore_launcher_browser())
+
+#         if restored:
+#             print(
+#                 "[PROCESS MONITOR] Preserved launcher browser restored "
+#                 "and foreground requested."
+#             )
+
+#         else:
+#             print(
+#                 "[PROCESS MONITOR] Preserved launcher browser could not be "
+#                 "restored automatically."
+#             )
+
+#         return restored
+
+#     except Exception as error:
+#         print(
+#             "[PROCESS MONITOR] Unable to restore preserved launcher browser:",
+#             error,
+#         )
+
+#         return False
+
+
 # def start_proctor_socket(
 #     session,
 #     tracking_start_event=None,
 #     audio_monitor=None,
 #     before_exam_complete_callback=None,
 #     before_tracking_start_callback=None,
+#     audio_monitor_provider=None,
 # ):
 #     """
 #     Start the native Socket.IO client.
@@ -2180,15 +3373,29 @@
 
 #         socket_client.exam_completed_callback = exam_completed
 
-#         if audio_monitor is not None:
+#         if audio_monitor is not None or callable(audio_monitor_provider):
+
+#             def resolve_audio_monitor():
+#                 return (
+#                     audio_monitor_provider()
+#                     if callable(audio_monitor_provider)
+#                     else audio_monitor
+#                 )
 
 #             def microphone_devices_request(
 #                 data,
 #             ):
-#                 status = audio_monitor.get_status()
+#                 monitor = resolve_audio_monitor()
+#                 if monitor is None:
+#                     return {
+#                         "devices": [],
+#                         "current_device": None,
+#                         "reason": "MICROPHONE_INITIALIZING",
+#                     }
+#                 status = monitor.get_status()
 
 #                 return {
-#                     "devices": audio_monitor.get_available_microphones(),
+#                     "devices": monitor.get_available_microphones(),
 #                     "current_device": status.get("active_microphone"),
 #                     "reason": None,
 #                 }
@@ -2218,7 +3425,10 @@
 #                         "reason": "MICROPHONE_DEVICE_KEY_REQUIRED",
 #                     }
 
-#                 return audio_monitor.switch_microphone(
+#                 monitor = resolve_audio_monitor()
+#                 if monitor is None:
+#                     return {"success": False, "reason": "MICROPHONE_INITIALIZING"}
+#                 return monitor.switch_microphone(
 #                     device_key=device_key,
 #                     timeout=8.0,
 #                 )
@@ -2742,7 +3952,9 @@
 
 # def initialize_proctoring_pipeline(
 #     session,
+#     startup_status_callback=None,
 # ):
+#     report = startup_status_callback or (lambda message: None)
 #     camera = None
 
 #     microphone = None
@@ -2782,12 +3994,15 @@
 
 #         print("[PROCTOR] Initializing native proctoring hardware...")
 
+#         report("Opening your camera...")
 #         print("[CAMERA] Starting camera...")
 
 #         camera = open_camera()
 
+#         report("Camera is ready.")
 #         print("[CAMERA] Camera opened successfully.")
 
+#         report("Checking available microphone devices...")
 #         print("[MICROPHONE] Discovering microphone devices...")
 
 #         audio_device_manager = AudioDeviceManager()
@@ -2815,6 +4030,7 @@
 #             f"{selected_microphone.get('sample_rate')}"
 #         )
 
+#         report("Microphone selected. Preparing audio checks...")
 #         print("[VOICE] Initializing voice activity detector...")
 
 #         voice_activity_detector = VoiceActivityDetector(
@@ -2833,15 +4049,23 @@
 
 #         audio_event_queue = queue.Queue()
 
+#         model_paths = get_required_production_model_paths()
+
+#         report("Preparing face detection...")
 #         print("[MEDIAPIPE FACE DETECTOR] Loading face detector...")
 
-#         face_detector = MediaPipeFaceDetector()
+#         face_detector = MediaPipeFaceDetector(
+#             model_path=model_paths["face_detector"],
+#         )
 
 #         print("[MEDIAPIPE FACE DETECTOR] Face detector loaded successfully.")
 
+#         report("Preparing facial tracking...")
 #         print("[FACE LANDMARKER] Loading MediaPipe Face Landmarker...")
 
-#         face_landmarker = FaceLandmarker()
+#         face_landmarker = FaceLandmarker(
+#             model_path=model_paths["face_landmarker"],
+#         )
 
 #         print("[FACE LANDMARKER] MediaPipe model loaded successfully.")
 
@@ -2857,9 +4081,12 @@
 
 #         print("[HEAD] Head tracker initialized.")
 
+#         report("Preparing posture detection...")
 #         print("[POSE] Loading MediaPipe Pose Landmarker...")
 
-#         pose_landmarker = PoseLandmarker()
+#         pose_landmarker = PoseLandmarker(
+#             model_path=model_paths["pose_landmarker"],
+#         )
 
 #         print("[POSE] Pose Landmarker loaded successfully.")
 
@@ -2869,12 +4096,16 @@
 
 #         print("[POSTURE] Posture monitor initialized.")
 
+#         report("Preparing object detection...")
 #         print("[YOLO26] Loading object detector...")
 
-#         object_detector = YOLO26ObjectDetector()
+#         object_detector = YOLO26ObjectDetector(
+#             model_path=model_paths["object_detector"],
+#         )
 
 #         print("[YOLO26] Object detector loaded successfully.")
 
+#         report("Preparing secure evidence handling...")
 #         print("[EVIDENCE] Initializing evidence store...")
 
 #         real_evidence_store = EvidenceStore(
@@ -2925,6 +4156,7 @@
 #         # AnomalyManager are ready. The monitor preserves the original PCM
 #         # stream for evidence while the VAD can independently use its
 #         # detector-compatible processing path.
+#         report("Starting microphone monitoring...")
 #         print("[AUDIO] Starting audio monitor...")
 
 #         audio_monitor = IncidentRecordingAudioMonitor(
@@ -2942,8 +4174,10 @@
 
 #         microphone = audio_monitor
 
+#         report("Microphone monitoring is ready.")
 #         print("[AUDIO] Audio monitor started successfully.")
 
+#         report("Preparing secure assessment services...")
 #         print("[API] Initializing proctoring API...")
 
 #         proctoring_api = ProctoringAPI(token=session.get("raw_token"))
@@ -2987,7 +4221,15 @@
 #             "shutdown_reason": None,
 #         }
 
-#     except Exception:
+#     except Exception as error:
+#         print("[PROCTOR] Native proctoring pipeline initialization FAILED.")
+#         traceback.print_exception(
+#             type(error),
+#             error,
+#             error.__traceback__,
+#             file=sys.stderr,
+#         )
+
 #         cleanup_proctoring_pipeline(
 #             camera=camera,
 #             microphone=microphone,
@@ -5572,10 +6814,78 @@
 
 #         object_anomalies = get_object_anomalies(object_detections)
 
+#         # Build lightweight, event-specific evidence regions once per frame.
+#         # The AnomalyManager draws only the regions belonging to the violation
+#         # that is actually being captured, so saved evidence stays clean and
+#         # does not contain unrelated detector boxes.
+#         face_evidence_regions = []
+
+#         for face in faces:
+#             coordinates = get_face_coordinates(face)
+
+#             if not isinstance(coordinates, dict):
+#                 continue
+
+#             try:
+#                 face_x = int(coordinates.get("x"))
+#                 face_y = int(coordinates.get("y"))
+#                 face_width = int(coordinates.get("width"))
+#                 face_height = int(coordinates.get("height"))
+#             except (TypeError, ValueError):
+#                 continue
+
+#             if face_width <= 0 or face_height <= 0:
+#                 continue
+
+#             face_evidence_regions.append(
+#                 {
+#                     "x": face_x,
+#                     "y": face_y,
+#                     "width": face_width,
+#                     "height": face_height,
+#                     "evidence_label": "FACE",
+#                 }
+#             )
+
+#         phone_evidence_regions = [
+#             dict(detection)
+#             for detection in object_anomalies.get(
+#                 "phone_detections",
+#                 [],
+#             )
+#             if isinstance(detection, dict)
+#         ]
+
+#         book_evidence_regions = [
+#             dict(detection)
+#             for detection in object_anomalies.get(
+#                 "book_detections",
+#                 [],
+#             )
+#             if isinstance(detection, dict)
+#         ]
+
+#         person_evidence_regions = [
+#             dict(detection)
+#             for detection in object_anomalies.get(
+#                 "person_detections",
+#                 [],
+#             )
+#             if isinstance(detection, dict)
+#         ]
+
+#         evidence_regions = {
+#             "PHONE_DETECTED": phone_evidence_regions,
+#             "BOOK_DETECTED": book_evidence_regions,
+#             "MULTIPLE_FACES": face_evidence_regions,
+#             "EXTRA_PERSON": person_evidence_regions,
+#         }
+
 #         anomaly_metadata = {
 #             "frame_number": frame_count,
 #             "face_count": face_count,
 #             "landmark_valid": landmark_valid,
+#             "faces": face_evidence_regions,
 #             "face_presence": {
 #                 "decision": face_presence.get(
 #                     "decision",
@@ -5743,6 +7053,7 @@
 #                 },
 #                 frame=frame,
 #                 metadata=anomaly_metadata,
+#                 evidence_regions=evidence_regions,
 #             )
 
 #         with pending_violations_lock:
@@ -5940,12 +7251,12 @@
 
 #     print("[PROCTOR] Proctoring session active.")
 
-#     try:
+#     process_monitor = None
 
+#     try:
 #         run_proctoring_detection_loop(pipeline)
 
 #     except KeyboardInterrupt:
-
 #         print()
 
 #         print("[PROCTOR] Development stop requested.")
@@ -5956,7 +7267,6 @@
 #         )
 
 #     finally:
-
 #         final_reason = pipeline.get("shutdown_reason") or (
 #             "EXAM_COMPLETE" if exam_completed_flag else "SESSION_FINALIZATION"
 #         )
@@ -5973,7 +7283,33 @@
 #             reason=final_reason,
 #         )
 
-#         stop_process_monitor_frontend_forwarder(pipeline)
+#         if exam_completed_flag:
+#             proctor_socket = pipeline.get("proctor_socket")
+
+#             if proctor_socket is not None:
+#                 try:
+#                     termination_sent = proctor_socket.notify_proctor_terminated(
+#                         reason="EXAM_COMPLETE"
+#                     )
+
+#                     if termination_sent:
+#                         print(
+#                             "[PROCTOR] Successful exam completion "
+#                             "termination notification sent."
+#                         )
+
+#                     else:
+#                         print(
+#                             "[PROCTOR] Successful exam completion "
+#                             "termination notification could not be sent."
+#                         )
+
+#                 except Exception as error:
+#                     print(
+#                         "[PROCTOR] Successful completion "
+#                         "termination notification failed:",
+#                         error,
+#                     )
 
 #         stop_process_monitor_frontend_forwarder(pipeline)
 
@@ -5985,18 +7321,42 @@
 #             pipeline["process_monitor"] = None
 
 #         try:
+#             kiosk.stop()
 
+#         except Exception as error:
+#             print(
+#                 "[PROCTOR] Kiosk stop error:",
+#                 error,
+#             )
+
+#         try:
 #             keyboard_lockdown.stop()
 
 #         except Exception as error:
-
 #             print(
 #                 "[PROCTOR] Keyboard unlock error:",
 #                 error,
 #             )
 
-#         try:
+#         if exam_completed_flag:
+#             restored_launcher = restore_preserved_launcher_browser(process_monitor)
 
+#             if restored_launcher:
+#                 print(
+#                     "[PROCTOR] Exam completed. "
+#                     "Original Skolariq launcher "
+#                     "browser restored."
+#                 )
+
+#             else:
+#                 print(
+#                     "[PROCTOR] Exam completed, but "
+#                     "the original Skolariq launcher "
+#                     "browser could not be restored "
+#                     "automatically."
+#                 )
+
+#         try:
 #             cleanup_proctoring_pipeline(
 #                 camera=pipeline.get("camera"),
 #                 microphone=pipeline.get("microphone"),
@@ -6015,25 +7375,10 @@
 #             )
 
 #         except Exception as error:
-
 #             print(
 #                 "[PROCTOR] Pipeline cleanup error:",
 #                 error,
 #             )
-
-#         try:
-
-#             kiosk.stop()
-
-#         except Exception as error:
-
-#             print(
-#                 "[PROCTOR] Kiosk stop error:",
-#                 error,
-#             )
-
-#         if exam_completed_flag:
-#             open_assessments_center()
 
 
 # def terminate_startup_failure(
@@ -6150,6 +7495,12 @@
 #     # "proctor-tracking-start" to this Python client.
 #     tracking_start_event = threading.Event()
 
+#     # Human-readable preparation messages are buffered until the authenticated
+#     # proctor socket has connected and joined its session room. Only meaningful
+#     # startup stages are added here; token/session/debug diagnostics remain
+#     # console-only.
+#     startup_status_queue = queue.Queue()
+
 #     token = get_launch_token()
 
 #     try:
@@ -6179,51 +7530,192 @@
 #         safe_session_log,
 #     )
 
-#     # A valid new launch may supersede an independently running stale proctor.
-#     # This cleanup is deliberately best-effort and MUST NEVER prevent the new
-#     # assessment from starting. The cleanup implementation also protects this
-#     # process and every launcher/ancestor in its active process chain.
+#     kiosk = None
+#     keyboard_lockdown = None
+#     socket_client = None
+#     process_monitor = None
+#     pipeline = None
+#     startup_forwarder = None
+#     process_monitor_frontend_queue = queue.Queue()
+#     startup_phase = threading.Event()
+#     startup_phase.set()
+#     startup_phase_lock = threading.Lock()
+
+#     def report(message):
+#         queue_startup_status(startup_status_queue, message)
+
+#     def process_frontend_callback(payload):
+#         with startup_phase_lock:
+#             if startup_phase.is_set():
+#                 message = _get_process_monitor_frontend_message(payload)
+#                 if message:
+#                     startup_status_queue.put(
+#                         {"message": message, "legacy_process_notice": True}
+#                     )
+#             else:
+#                 process_monitor_frontend_queue.put(payload)
+
+#     def before_tracking_start():
+#         if pipeline is None or not pipeline.get("audio_monitor"):
+#             raise RuntimeError("Native pipeline is not ready for tracking.")
+#         reset_audio_tracking_state(pipeline)
+
+#     def before_exam_complete():
+#         if pipeline is not None:
+#             return wait_for_final_evidence_flush(
+#                 pipeline=pipeline, reason="EXAM_COMPLETE"
+#             )
+#         return False
+
 #     try:
-#         terminate_previous_proctor_instances()
-#     except Exception as error:
+#         report("Preparing Skolariq Proctor for your assessment...")
+#         report("Connecting to the secure assessment session...")
+#         socket_client = start_proctor_socket(
+#             session,
+#             tracking_start_event=tracking_start_event,
+#             audio_monitor_provider=lambda: (
+#                 pipeline.get("audio_monitor") if pipeline is not None else None
+#             ),
+#             before_exam_complete_callback=before_exam_complete,
+#             before_tracking_start_callback=before_tracking_start,
+#         )
+#         if socket_client is None:
+#             raise RuntimeError("Secure proctor socket could not be started.")
+#         report("Secure assessment connection established.")
+#         startup_forwarder = start_startup_status_forwarder(
+#             startup_status_queue, socket_client
+#         )
+#         # Let the room join happen before expensive native work where possible.
+#         # A slow/offline connection does not block the hardware checks forever.
+#         initial_join_deadline = time.monotonic() + 3.0
+#         while time.monotonic() < initial_join_deadline:
+#             if (
+#                 getattr(socket_client.sio, "connected", False)
+#                 and socket_client.joined_room
+#             ):
+#                 break
+#             time.sleep(0.05)
+#         report("Checking required application files...")
+
+#         (
+#             models_valid,
+#             required_model_paths,
+#             invalid_models,
+#         ) = validate_required_production_models()
+
+#         if not models_valid:
+#             print()
+#             print("[MODEL VALIDATION] Required application file validation FAILED.")
+
+#             # for invalid_model in invalid_models:
+#             #     print(
+#             #         "[MODEL VALIDATION] Missing/invalid resource "
+#             #         f"| key={invalid_model.get('key')} "
+#             #         f"| path={invalid_model.get('path')}"
+#             #     )
+#             for invalid_model in invalid_models:
+#                 print(
+#                     "[MODEL VALIDATION] Invalid production resource "
+#                     f"| key={invalid_model.get('key')} "
+#                     f"| reason={invalid_model.get('reason')} "
+#                     f"| path={invalid_model.get('path')} "
+#                     f"| size={invalid_model.get('size')} "
+#                     f"| expected_sha256={invalid_model.get('expected_sha256')} "
+#                     f"| actual_sha256={invalid_model.get('actual_sha256')}"
+#                 )
+
+#             print(
+#                 "[MODEL VALIDATION] Startup blocked because the production "
+#                 "detection pipeline is incomplete."
+#             )
+
+#             stop_startup_status_forwarder(startup_status_queue, startup_forwarder)
+#             startup_forwarder = None
+#             notify = getattr(socket_client, "notify_application_integrity_error", None)
+#             delivered = False
+#             try:
+#                 if callable(notify) and getattr(socket_client, "joined_room", False):
+#                     delivered = bool(notify(MODEL_VALIDATION_FRONTEND_MESSAGE))
+#             except Exception:
+#                 pass
+#             if not delivered:
+#                 emit_startup_model_validation_error(session)
+#             else:
+#                 time.sleep(0.25)
+
+#             print("[PROCTOR] " + MODEL_VALIDATION_FRONTEND_MESSAGE)
+
+#             sys.exit(1)
+
 #         print(
-#             "[PROCTOR][DUPLICATE CLEANUP] Unexpected cleanup error; "
-#             "continuing startup safely. "
-#             f"Reason: {error}"
+#             "[MODEL VALIDATION] Required production model files verified "
+#             f"| count={len(required_model_paths)}"
 #         )
 
-#     kiosk = None
+#         report("Required application files are ready.")
 
-#     keyboard_lockdown = None
+#         report("Checking for an earlier Skolariq Proctor session...")
 
-#     socket_client = None
+#         # A valid new launch may supersede an independently running stale proctor.
+#         # This cleanup is deliberately best-effort and MUST NEVER prevent the new
+#         # assessment from starting. The cleanup implementation also protects this
+#         # process and every launcher/ancestor in its active process chain.
+#         try:
+#             terminate_previous_proctor_instances(startup_status_callback=report)
+#         except Exception as error:
+#             report("Previous application cleanup could not be fully verified.")
+#             print(
+#                 "[PROCTOR][DUPLICATE CLEANUP] Unexpected cleanup error; "
+#                 "continuing startup safely. "
+#                 f"Reason: {error}"
+#             )
 
-#     process_monitor = None
-
-#     pipeline = None
-
-#     # ProcessMonitor may detect and close restricted applications before the
-#     # Socket.IO connection exists. Keep only frontend-safe message payloads in
-#     # this queue until the proctor socket has joined its room.
-#     process_monitor_frontend_queue = queue.Queue()
-
-#     try:
+#         report("Previous session check completed.")
 
 #         print()
 
 #         print("[PROCTOR] Securing desktop before camera and microphone startup...")
 
+#         report("Checking for applications that may interfere with the assessment...")
+
 #         process_monitor = prepare_process_monitor(
-#             frontend_event_callback=process_monitor_frontend_queue.put,
+#             frontend_event_callback=process_frontend_callback,
 #         )
 
-#         perform_pre_exam_process_cleanup(process_monitor)
+#         report(
+#             "Checking for remote access, screen-sharing and other restricted applications..."
+#         )
+#         cleanup_result = perform_pre_exam_process_cleanup(process_monitor)
+#         if not cleanup_result.get("supported"):
+#             report("Pre-assessment application cleanup is unavailable.")
+#         elif cleanup_result.get("cleanup_error"):
+#             report("Application cleanup could not be fully verified.")
+#         else:
+#             detected_count = len(cleanup_result.get("detected", []))
+#             terminated_count = len(cleanup_result.get("terminated", []))
+#             failed_count = len(cleanup_result.get("failed", []))
+#             if detected_count:
+#                 report(f"Restricted applications detected: {detected_count}.")
+#             else:
+#                 report("No restricted applications were reported by the startup scan.")
+#             if terminated_count:
+#                 report(f"Restricted applications closed: {terminated_count}.")
+#             if failed_count:
+#                 report(
+#                     f"Some applications could not be closed yet ({failed_count}). Monitoring will continue."
+#                 )
+
+#         report("Application safety checks completed.")
 
 #         print()
 
 #         print("[PROCTOR] Performing mandatory " "camera and microphone check...")
 
-#         pipeline = initialize_proctoring_pipeline(session)
+#         report("Checking your camera and microphone...")
+
+#         pipeline = initialize_proctoring_pipeline(
+#             session, startup_status_callback=report
+#         )
 
 #         pipeline["process_monitor"] = process_monitor
 #         pipeline["process_monitor_frontend_queue"] = process_monitor_frontend_queue
@@ -6234,36 +7726,13 @@
 
 #         print("[PROCTOR] Microphone check: PASSED")
 
+#         report("Camera and microphone are ready.")
+
 #         print()
 
 #         print("[PROCTOR] Starting secure exam " "environment...")
 
-#         # Attach the new tracking gate before starting the socket.
-#         # The detection loop will keep the camera/microphone alive,
-#         # but all detector/anomaly/evidence work remains paused until
-#         # this event is set by the validated socket start signal.
 #         pipeline["tracking_start_event"] = tracking_start_event
-
-#         def before_tracking_start():
-#             # Match the working test_v2 behavior: discard bootstrap audio and
-#             # begin the real assessment from a fresh VAD/incident state.
-#             reset_audio_tracking_state(pipeline)
-
-#         def before_exam_complete():
-#             return wait_for_final_evidence_flush(
-#                 pipeline=pipeline,
-#                 reason="EXAM_COMPLETE",
-#             )
-
-#         socket_client = start_proctor_socket(
-#             session,
-#             tracking_start_event=tracking_start_event,
-#             audio_monitor=pipeline.get("audio_monitor"),
-#             before_exam_complete_callback=before_exam_complete,
-#             before_tracking_start_callback=before_tracking_start,
-#         )
-
-#         # Attach the same live socket client to the running pipeline.
 #         pipeline["proctor_socket"] = socket_client
 
 #         if socket_client is not None:
@@ -6326,18 +7795,41 @@
 #                 reason="SECURE_DESKTOP",
 #             )
 
-#         kiosk, kiosk_process = start_kiosk(
-#             token,
-#             proctor_socket=socket_client,
-#             before_security_termination_callback=before_security_termination,
-#         )
+#         join_deadline = time.monotonic() + 5.0
+#         while time.monotonic() < join_deadline:
+#             if (
+#                 getattr(socket_client.sio, "connected", False)
+#                 and socket_client.joined_room
+#             ):
+#                 break
+#             time.sleep(0.05)
 
+#         report("Opening the secure assessment environment...")
+
+#         try:
+#             kiosk, kiosk_process = start_kiosk(
+#                 token,
+#                 proctor_socket=socket_client,
+#                 before_security_termination_callback=before_security_termination,
+#             )
+#         except SystemExit:
+#             report(
+#                 "Secure assessment window could not be opened. Please restart the application."
+#             )
+#             raise
+
+#         report("Secure assessment window opened.")
 #         activate_process_monitor(
 #             process_monitor=process_monitor,
 #             kiosk_process=kiosk_process,
+#             startup_status_callback=report,
 #         )
 
+#         report("Preparing secure keyboard controls...")
 #         keyboard_lockdown = start_keyboard_lockdown()
+#         with startup_phase_lock:
+#             startup_phase.clear()
+#             report("Secure assessment environment is ready.")
 
 #         run_proctor_session(
 #             kiosk,
@@ -6354,6 +7846,23 @@
 #         print("[PROCTOR] Startup/session failure.")
 
 #         print(f"[PROCTOR] Reason: {error}")
+
+#         traceback.print_exception(
+#             type(error),
+#             error,
+#             error.__traceback__,
+#             file=sys.stderr,
+#         )
+
+#         if startup_forwarder is not None and startup_phase.is_set():
+#             report(
+#                 "Secure assessment setup could not continue. Please restart the application or contact support."
+#             )
+#             stop_startup_status_forwarder(startup_status_queue, startup_forwarder)
+#             startup_forwarder = None
+
+#         if pipeline is not None:
+#             stop_process_monitor_frontend_forwarder(pipeline)
 
 #         terminate_startup_failure(
 #             kiosk=kiosk,
@@ -6372,6 +7881,8 @@
 #         pipeline = None
 
 #     finally:
+
+#         stop_startup_status_forwarder(startup_status_queue, startup_forwarder)
 
 #         if pipeline is not None:
 #             try:
@@ -6434,8 +7945,8 @@
 # if __name__ == "__main__":
 #     main()
 
-
 import argparse
+import hashlib
 import os
 import sys
 import time
@@ -6445,6 +7956,325 @@ import tempfile
 import threading
 import webbrowser
 import subprocess
+import traceback
+import faulthandler
+
+from pathlib import Path
+
+# -----------------------------------------------------------------------------
+# Persistent diagnostics
+# -----------------------------------------------------------------------------
+# The installed application writes its diagnostic output outside Program Files
+# so normal users can write logs without administrator privileges.
+DIAGNOSTIC_LOG_DIRECTORY_NAME = "Skolariq Proctor"
+DIAGNOSTIC_LOG_FILE_NAME = "proctor.log"
+_DIAGNOSTIC_LOG_HANDLE = None
+_DIAGNOSTIC_LOG_LOCK = threading.RLock()
+
+
+class _PersistentTeeStream:
+    """Mirror stdout/stderr to the console and the persistent diagnostic log."""
+
+    def __init__(self, original_stream, log_handle):
+        self.original_stream = original_stream
+        self.log_handle = log_handle
+
+    @property
+    def encoding(self):
+        return getattr(self.original_stream, "encoding", "utf-8") or "utf-8"
+
+    def write(self, data):
+        if data is None:
+            return 0
+
+        text = str(data)
+
+        with _DIAGNOSTIC_LOG_LOCK:
+            if self.original_stream is not None:
+                try:
+                    self.original_stream.write(text)
+                    self.original_stream.flush()
+                except Exception:
+                    pass
+
+            if self.log_handle is not None:
+                try:
+                    self.log_handle.write(text)
+                    self.log_handle.flush()
+                except Exception:
+                    pass
+
+        return len(text)
+
+    def flush(self):
+        with _DIAGNOSTIC_LOG_LOCK:
+            if self.original_stream is not None:
+                try:
+                    self.original_stream.flush()
+                except Exception:
+                    pass
+
+            if self.log_handle is not None:
+                try:
+                    self.log_handle.flush()
+                except Exception:
+                    pass
+
+    def isatty(self):
+        if self.original_stream is None:
+            return False
+
+        try:
+            return bool(self.original_stream.isatty())
+        except Exception:
+            return False
+
+
+def _get_persistent_log_path():
+    """
+    Return the diagnostic log path for the current runtime mode.
+
+    Development/source execution:
+        <project-root>/logs/proctor.log
+
+    Frozen/installed execution on Windows:
+        C:\\ProgramData\\Skolariq Proctor\\logs\\proctor.log
+
+    This keeps development logs beside the source project while ensuring an
+    installed application never tries to write inside Program Files.
+    """
+    is_frozen_build = bool(
+        getattr(
+            sys,
+            "frozen",
+            False,
+        )
+    )
+
+    if not is_frozen_build:
+        try:
+            project_root = Path(__file__).resolve().parents[1]
+        except Exception:
+            project_root = Path.cwd().resolve()
+
+        return project_root / "logs" / DIAGNOSTIC_LOG_FILE_NAME
+
+    if os.name == "nt":
+        program_data = str(
+            os.environ.get(
+                "PROGRAMDATA",
+                r"C:\ProgramData",
+            )
+            or ""
+        ).strip()
+
+        base_directory = Path(program_data or r"C:\ProgramData")
+    else:
+        base_directory = Path.home() / ".local" / "share"
+
+    return (
+        base_directory
+        / DIAGNOSTIC_LOG_DIRECTORY_NAME
+        / "logs"
+        / DIAGNOSTIC_LOG_FILE_NAME
+    )
+
+
+def _install_global_exception_logging():
+    original_excepthook = sys.excepthook
+
+    def process_exception_hook(exc_type, exc_value, exc_traceback):
+        try:
+            print("\n[UNHANDLED EXCEPTION] Application-level exception:")
+            traceback.print_exception(
+                exc_type,
+                exc_value,
+                exc_traceback,
+                file=sys.stderr,
+            )
+        except Exception:
+            pass
+
+        if original_excepthook is not None:
+            try:
+                original_excepthook(exc_type, exc_value, exc_traceback)
+            except Exception:
+                pass
+
+    sys.excepthook = process_exception_hook
+
+    previous_thread_hook = getattr(threading, "excepthook", None)
+
+    if previous_thread_hook is not None:
+
+        def thread_exception_hook(args):
+            try:
+                print(
+                    "\n[UNHANDLED THREAD EXCEPTION] "
+                    f"thread={getattr(args.thread, 'name', 'unknown')}"
+                )
+                traceback.print_exception(
+                    args.exc_type,
+                    args.exc_value,
+                    args.exc_traceback,
+                    file=sys.stderr,
+                )
+            except Exception:
+                pass
+
+            try:
+                previous_thread_hook(args)
+            except Exception:
+                pass
+
+        threading.excepthook = thread_exception_hook
+
+
+def initialize_persistent_diagnostics():
+    """
+    Start persistent diagnostics before environment/model initialization.
+
+    Development/source location:
+        <project-root>\\logs\\proctor.log
+
+    Frozen/installed Windows location:
+        C:\\ProgramData\\Skolariq Proctor\\logs\\proctor.log
+
+    If the selected location cannot be written for an unexpected reason,
+    logging falls back to the user's temporary directory instead of blocking
+    the exam.
+    """
+    global _DIAGNOSTIC_LOG_HANDLE
+
+    original_stdout = sys.stdout
+    original_stderr = sys.stderr
+
+    try:
+        log_path = _get_persistent_log_path()
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+
+        _DIAGNOSTIC_LOG_HANDLE = log_path.open(
+            "a",
+            encoding="utf-8",
+            buffering=1,
+        )
+
+    except Exception as primary_error:
+        try:
+            fallback_directory = (
+                Path(tempfile.gettempdir()) / DIAGNOSTIC_LOG_DIRECTORY_NAME / "logs"
+            )
+            fallback_directory.mkdir(parents=True, exist_ok=True)
+            log_path = fallback_directory / DIAGNOSTIC_LOG_FILE_NAME
+
+            _DIAGNOSTIC_LOG_HANDLE = log_path.open(
+                "a",
+                encoding="utf-8",
+                buffering=1,
+            )
+
+            if original_stderr is not None:
+                original_stderr.write(
+                    "[DIAGNOSTICS] ProgramData log initialization failed; "
+                    f"using fallback path. error={primary_error}\n"
+                )
+                original_stderr.flush()
+
+        except Exception as fallback_error:
+            if original_stderr is not None:
+                try:
+                    original_stderr.write(
+                        "[DIAGNOSTICS] Persistent logging unavailable. "
+                        f"primary_error={primary_error} "
+                        f"fallback_error={fallback_error}\n"
+                    )
+                    original_stderr.flush()
+                except Exception:
+                    pass
+
+            return None
+
+    sys.stdout = _PersistentTeeStream(original_stdout, _DIAGNOSTIC_LOG_HANDLE)
+    sys.stderr = _PersistentTeeStream(original_stderr, _DIAGNOSTIC_LOG_HANDLE)
+
+    _install_global_exception_logging()
+
+    try:
+        faulthandler.enable(
+            file=_DIAGNOSTIC_LOG_HANDLE,
+            all_threads=True,
+        )
+    except Exception as error:
+        print(f"[DIAGNOSTICS] Native crash handler could not be enabled: {error}")
+
+    print()
+    print("=" * 78)
+    print(
+        "[DIAGNOSTICS] Skolariq Proctor session started "
+        f"| utc={datetime.now(timezone.utc).isoformat() if 'datetime' in globals() else time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())} "
+        f"| pid={os.getpid()} "
+        f"| frozen={bool(getattr(sys, 'frozen', False))}"
+    )
+    print(f"[DIAGNOSTICS] Persistent log: {log_path}")
+    print("=" * 78)
+
+    return log_path
+
+
+PERSISTENT_DIAGNOSTIC_LOG_PATH = initialize_persistent_diagnostics()
+
+
+def _load_runtime_environment():
+    """
+    Prepare the minimal bootstrap state before importing project modules.
+
+    Runtime configuration is server-controlled in EVERY execution mode:
+
+    Development/source execution:
+        Fetch runtime configuration from the backend API.
+
+    Packaged/frozen execution:
+        Fetch runtime configuration from the backend API.
+
+    No .env or .env.prod file is loaded by main.py.
+
+    Backward compatibility:
+    - The existing development and frozen execution paths remain supported.
+    - Existing command-line/custom-protocol launch behavior remains unchanged.
+    - The actual runtime values are applied by
+      src.config.initialize_runtime_settings() immediately after this bootstrap
+      step and before importing auth/socket/vision/API modules.
+    """
+
+    is_frozen_build = bool(
+        getattr(
+            sys,
+            "frozen",
+            False,
+        )
+    )
+
+    print(
+        "[CONFIG] Runtime mode:",
+        "frozen" if is_frozen_build else "development",
+    )
+
+    print("[CONFIG] Local .env/.env.prod runtime configuration is disabled.")
+
+    print(
+        "[CONFIG] Runtime configuration will be fetched from the backend "
+        "before project modules are initialized."
+    )
+
+    return {
+        "is_frozen_build": is_frozen_build,
+        "env_filename": None,
+        "env_path": None,
+        "config_source": "remote",
+    }
+
+
+RUNTIME_ENVIRONMENT = _load_runtime_environment()
 
 try:
     import psutil
@@ -6463,12 +8293,57 @@ from urllib.parse import (
 import cv2
 import sounddevice as sd
 
+from src.config import (
+    initialize_runtime_settings,
+    is_frozen_application,
+    settings,
+)
+
+
+def _initialize_settings_before_project_imports():
+    """
+    Apply runtime configuration before importing any project module that may
+    cache settings at import time.
+
+    Development/source build:
+        runtime configuration is mandatory and comes from the backend.
+
+    Frozen/installed build:
+        runtime configuration is mandatory and comes from the backend.
+
+    Any network/configuration/validation failure blocks startup in every mode.
+    """
+
+    try:
+        initialize_runtime_settings()
+
+    except Exception as error:
+        print()
+        print("[CONFIG] Runtime configuration initialization FAILED.")
+        print(f"[CONFIG] Reason: {error}")
+
+        traceback.print_exception(
+            type(error),
+            error,
+            error.__traceback__,
+            file=sys.stderr,
+        )
+
+        print(
+            "[PROCTOR] Startup blocked because the required server-side "
+            "runtime configuration could not be loaded."
+        )
+
+        raise
+
+
+_initialize_settings_before_project_imports()
+
+
 from src.auth import (
     LaunchTokenError,
     validate_launch_token,
 )
-
-from src.config import settings
 
 from src.core.kiosk_manager import (
     KioskManager,
@@ -6546,7 +8421,24 @@ from src.api.proctoring_api import (
     ProctoringAPI,
 )
 
-PROTOCOL_SCHEME = "skolariq-proctor"
+PROTOCOL_SCHEME = str(
+    os.getenv(
+        "PROCTOR_PROTOCOL_SCHEME",
+        getattr(
+            settings,
+            "PROCTOR_PROTOCOL_SCHEME",
+            (
+                "skolariq-prod-proctor"
+                if bool(getattr(sys, "frozen", False))
+                else "skolariq-proctor"
+            ),
+        ),
+    )
+).strip() or (
+    "skolariq-prod-proctor"
+    if bool(getattr(sys, "frozen", False))
+    else "skolariq-proctor"
+)
 
 LAUNCH_ACTION = "launch"
 
@@ -6565,6 +8457,584 @@ exam_completed_flag = False
 FINAL_EVIDENCE_RETRY_DELAY_SECONDS = 2.0
 
 PREVIOUS_PROCTOR_INSTANCE_SHUTDOWN_TIMEOUT_SECONDS = 4.0
+
+# Production model contract.
+#
+# main.py deliberately uses only these four external vision model files.
+# Older/test assets such as YuNet, MobileNet, yolo26n.onnx and yolo26n.pt are
+# not part of the production pipeline and are not used as fallbacks here.
+REQUIRED_PRODUCTION_MODEL_FILES = {
+    "face_detector": Path("src") / "models" / "blaze_face_short_range.tflite",
+    "face_landmarker": Path("models") / "face_landmarker.task",
+    "pose_landmarker": Path("models") / "pose_landmarker.task",
+    "object_detector": Path("models") / "yolov8n.onnx",
+}
+
+REQUIRED_PRODUCTION_MODEL_SHA256 = {
+    "face_detector": (
+        "B4578F35940BF5A1A655214A1CCE5CAB13EBA73C1297CD78E1A04C2380B0152F"
+    ),
+    "face_landmarker": (
+        "64184E229B263107BC2B804C6625DB1341FF2BB731874B0BCC2FE6544E0BC9FF"
+    ),
+    "pose_landmarker": (
+        "5134A3AAD27A58B93DA0088D431F366DA362B44E3CCFBE3462B3827A839011B1"
+    ),
+    "object_detector": (
+        "B2BC52F40E8E1C532427D5BDE3575A5D5B571B739FAB2C6DF443733ED1589CBD"
+    ),
+}
+
+MODEL_VALIDATION_FRONTEND_MESSAGE = (
+    "Skolariq Proctor could not verify the required application files. "
+    "Please reinstall the application or contact support."
+)
+
+
+def get_runtime_resource_root():
+    """
+    Return the root that contains packaged/source application resources.
+
+    Development:
+        <project-root>/
+
+    PyInstaller onedir:
+        <installed-app>/_internal/
+    """
+
+    is_frozen = bool(
+        getattr(
+            sys,
+            "frozen",
+            False,
+        )
+    )
+
+    if is_frozen:
+        bundle_directory = getattr(
+            sys,
+            "_MEIPASS",
+            None,
+        )
+
+        if bundle_directory:
+            return Path(bundle_directory).resolve()
+
+        return Path(sys.executable).resolve().parent
+
+    try:
+        return Path(__file__).resolve().parents[1]
+
+    except Exception:
+        return Path.cwd().resolve()
+
+
+def get_required_production_model_paths():
+    resource_root = get_runtime_resource_root()
+
+    return {
+        key: (resource_root / relative_path).resolve()
+        for key, relative_path in REQUIRED_PRODUCTION_MODEL_FILES.items()
+    }
+
+
+def calculate_file_sha256(
+    file_path,
+    chunk_size=1024 * 1024,
+):
+    """
+    Calculate the complete SHA-256 fingerprint of a file.
+
+    The file is read in chunks instead of being loaded completely into RAM.
+    This keeps startup memory usage small even for larger model files.
+    """
+
+    digest = hashlib.sha256()
+
+    with Path(file_path).open("rb") as file_handle:
+
+        while True:
+            chunk = file_handle.read(chunk_size)
+
+            if not chunk:
+                break
+
+            digest.update(chunk)
+
+    return digest.hexdigest().upper()
+
+
+def validate_required_production_models():
+    """
+    Validate every external model required by the production pipeline.
+
+    Startup is allowed only when each required model:
+
+    1. Exists.
+    2. Is a regular file.
+    3. Contains data.
+    4. Has the exact approved SHA-256 fingerprint.
+
+    This detects:
+
+    - deleted model files;
+    - empty replacement files;
+    - corrupted model files;
+    - modified model files;
+    - another file renamed to the expected filename;
+    - another version of the model being substituted.
+
+    Returns:
+        (
+            is_valid,
+            model_paths,
+            invalid_models,
+        )
+    """
+
+    model_paths = get_required_production_model_paths()
+
+    invalid_models = []
+
+    for (
+        model_key,
+        model_path,
+    ) in model_paths.items():
+
+        expected_hash = (
+            str(
+                REQUIRED_PRODUCTION_MODEL_SHA256.get(
+                    model_key,
+                    "",
+                )
+                or ""
+            )
+            .strip()
+            .upper()
+        )
+
+        failure_reason = None
+
+        actual_hash = None
+
+        file_size = None
+
+        try:
+            if not model_path.is_file():
+                failure_reason = "MISSING"
+
+            else:
+                file_size = int(model_path.stat().st_size)
+
+                if file_size <= 0:
+                    failure_reason = "EMPTY"
+
+                elif not expected_hash:
+                    failure_reason = "EXPECTED_HASH_MISSING"
+
+                else:
+                    actual_hash = calculate_file_sha256(model_path)
+
+                    if actual_hash != expected_hash:
+                        failure_reason = "HASH_MISMATCH"
+
+        except Exception as error:
+            failure_reason = "VALIDATION_ERROR"
+
+            print(
+                "[MODEL VALIDATION] "
+                "Model validation exception "
+                f"| key={model_key} "
+                f"| path={model_path} "
+                f"| error={error}"
+            )
+
+        if failure_reason is None:
+            print(
+                "[MODEL VALIDATION] VERIFIED "
+                f"| key={model_key} "
+                f"| path={model_path} "
+                f"| size={file_size} "
+                f"| sha256={actual_hash}"
+            )
+
+        if failure_reason is not None:
+            print(
+                "[MODEL VALIDATION] FAILED "
+                f"| key={model_key} "
+                f"| reason={failure_reason} "
+                f"| path={model_path} "
+                f"| size={file_size} "
+                f"| expected_sha256={expected_hash or None} "
+                f"| actual_sha256={actual_hash}"
+            )
+
+            invalid_models.append(
+                {
+                    "key": model_key,
+                    "path": model_path,
+                    "reason": failure_reason,
+                    "size": file_size,
+                    "expected_sha256": expected_hash or None,
+                    "actual_sha256": actual_hash,
+                }
+            )
+
+    return (
+        len(invalid_models) == 0,
+        model_paths,
+        invalid_models,
+    )
+
+
+def emit_startup_model_validation_error(session):
+    """
+    Best-effort frontend notification for a model-integrity startup failure.
+
+    The existing proctor-process-monitor-event path is intentionally reused so
+    current frontend/server builds that already display sanitized native-client
+    messages remain backward compatible. Only the human-readable message is
+    emitted; model names/paths are never sent to the frontend.
+    """
+
+    if not isinstance(session, dict):
+        return False
+
+    socket_client = None
+
+    try:
+        socket_client = ProctorSocketClient(
+            server_url=get_socket_server_url(),
+            token=session.get("raw_token"),
+            proctor_session_id=session["proctor_session_id"],
+            test_id=session["test_id"],
+            schedule_id=session["schedule_id"],
+        )
+
+        socket_client.start_background()
+
+        deadline = time.monotonic() + 5.0
+
+        while time.monotonic() < deadline:
+            sio_client = getattr(
+                socket_client,
+                "sio",
+                None,
+            )
+
+            connected = bool(
+                sio_client is not None
+                and getattr(
+                    sio_client,
+                    "connected",
+                    False,
+                )
+            )
+
+            joined_room = bool(
+                getattr(
+                    socket_client,
+                    "joined_room",
+                    False,
+                )
+            )
+
+            if connected and joined_room:
+                notify_integrity_error = getattr(
+                    socket_client,
+                    "notify_application_integrity_error",
+                    None,
+                )
+
+                if callable(notify_integrity_error):
+                    emitted = notify_integrity_error(MODEL_VALIDATION_FRONTEND_MESSAGE)
+                else:
+                    # Backward compatibility with older socket clients that do
+                    # not yet expose the dedicated integrity-error helper.
+                    emitted = emit_process_monitor_frontend_event(
+                        socket_client=socket_client,
+                        payload={
+                            "message": MODEL_VALIDATION_FRONTEND_MESSAGE,
+                        },
+                    )
+
+                if emitted:
+                    # Give the Socket.IO client a brief opportunity to flush the
+                    # outbound packet before this short-lived startup socket closes.
+                    time.sleep(0.25)
+
+                return bool(emitted)
+
+            time.sleep(0.10)
+
+        print(
+            "[MODEL VALIDATION] Frontend notification could not be delivered "
+            "before the startup socket timeout."
+        )
+
+        return False
+
+    except Exception as error:
+        print(
+            "[MODEL VALIDATION] Frontend notification error:",
+            error,
+        )
+
+        return False
+
+    finally:
+        if socket_client is not None:
+            try:
+                socket_client.disconnect()
+            except Exception:
+                pass
+
+
+STARTUP_STATUS_EVENT_NAME = "proctor-startup-status"
+
+
+def _get_startup_status_message(payload):
+    if isinstance(payload, dict):
+        message = payload.get("message")
+    else:
+        message = payload
+
+    message = str(message or "").strip()
+    return message or None
+
+
+def emit_startup_status_event(socket_client, payload):
+    """
+    Emit one intentionally simple, human-readable startup status message.
+
+    No token, model name/path, PID, process name, internal exception, or other
+    diagnostic metadata is included in this event. Console diagnostics remain
+    unchanged and are deliberately separate from the frontend status feed.
+    """
+
+    message = _get_startup_status_message(payload)
+
+    if not message or socket_client is None:
+        return False
+
+    sio_client = getattr(socket_client, "sio", None)
+
+    if sio_client is None or not getattr(sio_client, "connected", False):
+        return False
+
+    if not bool(getattr(socket_client, "joined_room", False)):
+        return False
+
+    notify = getattr(socket_client, "notify_startup_status", None)
+    if callable(notify):
+        return bool(notify(message))
+
+    generic_emit = getattr(socket_client, "_emit_proctor_event", None)
+
+    if callable(generic_emit):
+        return bool(
+            generic_emit(
+                event_name=STARTUP_STATUS_EVENT_NAME,
+                payload={"message": message},
+                log_label="STARTUP STATUS",
+            )
+        )
+
+    # Backward compatibility with an older ProctorSocketClient implementation.
+    try:
+        sio_client.emit(
+            STARTUP_STATUS_EVENT_NAME,
+            {
+                "proctor_session_id": str(
+                    getattr(socket_client, "proctor_session_id", "")
+                ),
+                "test_id": int(getattr(socket_client, "test_id")),
+                "schedule_id": int(getattr(socket_client, "schedule_id")),
+                "message": message,
+            },
+        )
+        return True
+    except Exception as error:
+        print(
+            "[STARTUP STATUS][SOCKET] Frontend status emit failed:",
+            error,
+        )
+        return False
+
+
+def queue_startup_status(status_queue, message):
+    """Queue a frontend-safe startup message until the socket room is ready."""
+
+    message = _get_startup_status_message(message)
+
+    if not message or status_queue is None:
+        return False
+
+    try:
+        status_queue.put({"message": message})
+        return True
+    except Exception:
+        return False
+
+
+def emit_or_queue_startup_status(status_queue, socket_client, message):
+    """
+    Emit immediately when possible; otherwise preserve the message for the
+    startup flush that runs after the secure proctor socket joins its room.
+    """
+
+    if emit_startup_status_event(socket_client, message):
+        return True
+
+    return queue_startup_status(status_queue, message)
+
+
+def flush_startup_status_queue(status_queue, socket_client, timeout=5.0):
+    """
+    Deliver startup messages accumulated before Socket.IO became available.
+
+    This waits only for the already-starting socket client to connect and join
+    its authenticated proctor room. If that does not happen, messages remain
+    queued and normal startup error handling continues unchanged.
+    """
+
+    if status_queue is None or socket_client is None:
+        return False
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+
+    while time.monotonic() < deadline:
+        sio_client = getattr(socket_client, "sio", None)
+
+        if (
+            sio_client is not None
+            and getattr(sio_client, "connected", False)
+            and bool(getattr(socket_client, "joined_room", False))
+        ):
+            break
+
+        time.sleep(0.05)
+    else:
+        return False
+
+    delivered_any = False
+
+    while True:
+        try:
+            payload = status_queue.get_nowait()
+        except queue.Empty:
+            break
+        except Exception:
+            break
+
+        if emit_startup_status_event(socket_client, payload):
+            delivered_any = True
+            continue
+
+        # Preserve the current message if delivery unexpectedly becomes
+        # unavailable (for example, a reconnect occurs during the flush).
+        try:
+            status_queue.put(payload)
+        except Exception:
+            pass
+
+        break
+
+    return delivered_any
+
+
+def start_startup_status_forwarder(status_queue, socket_client):
+    """Send startup events in FIFO order, retaining unsent messages on reconnect."""
+    stop_event = threading.Event()
+
+    def worker():
+        pending = None
+        status_sent = False
+        ever_joined = False
+        next_retry = time.monotonic() + 2.0
+        retries = 0
+        while not stop_event.is_set():
+            if pending is None:
+                try:
+                    pending = status_queue.get(timeout=0.2)
+                    status_sent = False
+                except queue.Empty:
+                    continue
+
+            sio = getattr(socket_client, "sio", None)
+            joined = bool(
+                getattr(sio, "connected", False)
+                and getattr(socket_client, "joined_room", False)
+            )
+            ever_joined = ever_joined or joined
+            # Socket.IO handles reconnects after a successful connection. Its
+            # initial failed connect may need an explicit retry, however.
+            if (
+                not ever_joined
+                and not joined
+                and retries < 3
+                and time.monotonic() >= next_retry
+            ):
+                connection_thread = getattr(socket_client, "connection_thread", None)
+                reconnect_task = getattr(sio, "_reconnect_task", None)
+                engine_state = getattr(
+                    getattr(sio, "eio", None), "state", "disconnected"
+                )
+                if (
+                    not getattr(sio, "connected", False)
+                    and engine_state == "disconnected"
+                    and not (connection_thread and connection_thread.is_alive())
+                    and not (reconnect_task and reconnect_task.is_alive())
+                ):
+                    try:
+                        socket_client.start_background()
+                        retries += 1
+                    except Exception as error:
+                        print("[STARTUP STATUS] Connection retry failed:", error)
+                        retries += 1
+                next_retry = time.monotonic() + 2.0
+
+            try:
+                if not status_sent:
+                    status_sent = emit_startup_status_event(socket_client, pending)
+                delivered = status_sent
+                # Preserve the older process-monitor event contract too. The
+                # extra flag exists only in this local queue, never on the wire.
+                if delivered and pending.get("legacy_process_notice"):
+                    delivered = emit_process_monitor_frontend_event(
+                        socket_client, pending
+                    )
+            except Exception as error:
+                print("[STARTUP STATUS] Delivery failed:", error)
+                delivered = False
+
+            if delivered:
+                finished = (
+                    _get_startup_status_message(pending)
+                    == "Secure assessment environment is ready."
+                )
+                status_queue.task_done()
+                pending = None
+                if finished:
+                    return
+            else:
+                stop_event.wait(0.2)
+
+    thread = threading.Thread(target=worker, name="SkolariqStartupStatus", daemon=True)
+    thread.start()
+    return stop_event, thread
+
+
+def stop_startup_status_forwarder(status_queue, forwarder, drain_timeout=2.0):
+    if forwarder is None:
+        return
+    stop_event, thread = forwarder
+    deadline = time.monotonic() + drain_timeout
+    while status_queue.unfinished_tasks and time.monotonic() < deadline:
+        time.sleep(0.05)
+    stop_event.set()
+    thread.join(timeout=1.0)
+
 
 # Voice detection/incident behavior.
 # Keep production behavior aligned with the validated test_v2 flow:
@@ -7977,13 +10447,15 @@ def _force_terminate_previous_proctor(process):
     return not psutil.pid_exists(pid)
 
 
-def terminate_previous_proctor_instances():
+def terminate_previous_proctor_instances(startup_status_callback=None):
     """
     A valid new launch supersedes any stale instance of this same application.
 
     Unrelated Python/backend processes are deliberately ignored.
     """
+    report = startup_status_callback or (lambda message: None)
     if psutil is None:
+        report("Previous application check is unavailable on this device.")
         print(
             "[PROCTOR][DUPLICATE CLEANUP] psutil unavailable; "
             "skipping stale-instance cleanup."
@@ -8010,6 +10482,7 @@ def terminate_previous_proctor_instances():
 
     if not candidates:
         print("[PROCTOR][DUPLICATE CLEANUP] No previous proctor instance found.")
+        report("No previous proctor application session was found.")
         return []
 
     terminated_pids = []
@@ -8030,13 +10503,16 @@ def terminate_previous_proctor_instances():
             f"| process={process_name} | pid={pid}"
         )
 
+        report("An earlier proctor application instance was detected. Closing it...")
         if _force_terminate_previous_proctor(process):
             terminated_pids.append(pid)
+            report("Earlier proctor application instance closed successfully.")
             print(
                 "[PROCTOR][DUPLICATE CLEANUP] Previous instance terminated "
                 f"| pid={pid}"
             )
         else:
+            report("An earlier application instance could not be fully closed.")
             print(
                 "[PROCTOR][DUPLICATE CLEANUP] Warning: previous instance could "
                 f"not be fully terminated | pid={pid}. Startup will continue."
@@ -8439,6 +10915,7 @@ def stop_process_monitor_frontend_forwarder(
 def activate_process_monitor(
     process_monitor,
     kiosk_process,
+    startup_status_callback=None,
 ):
     """
     Protect the kiosk process tree and start continuous targeted monitoring.
@@ -8449,12 +10926,15 @@ def activate_process_monitor(
     apps, and duplicate proctor instances) without repeatedly sweeping every
     current-user process.
     """
+    report = startup_status_callback or (lambda message: None)
     if process_monitor is None:
+        report("Continuous application monitoring is unavailable.")
         return False
 
     kiosk_pid = get_process_pid(kiosk_process)
 
     if kiosk_pid is None:
+        report("Extra browser cleanup could not be verified yet.")
         print(
             "[PROCESS MONITOR] Kiosk PID is unavailable. "
             "External-browser termination will remain disabled until a "
@@ -8490,37 +10970,51 @@ def activate_process_monitor(
             kiosk_pid = None
 
     if kiosk_pid is not None:
+        report("Checking for extra browser sessions...")
         try:
             terminated_browser_pids = (
                 process_monitor.terminate_pre_kiosk_browser_processes()
             )
 
             if terminated_browser_pids:
+                report("Extra browser sessions detected and closed successfully.")
                 print(
                     "[PROCESS MONITOR] Pre-existing browser sessions terminated. "
                     f"Root PIDs={terminated_browser_pids}"
                 )
 
             else:
+                report("No extra browser sessions required closure.")
                 print(
                     "[PROCESS MONITOR] No pre-existing browser session "
                     "required termination."
                 )
 
         except Exception as error:
+            report("Extra browser cleanup could not be fully verified.")
             print(
                 "[PROCESS MONITOR] Failed to terminate "
                 "pre-existing browser sessions:",
                 error,
             )
 
+        # The updated ProcessMonitor preserves the browser window that launched
+        # Skolariq Proctor while terminating all other external browsers. Hide
+        # that preserved normal browser behind the secure kiosk for the exam.
+        minimize_preserved_launcher_browser(process_monitor)
+
+    report(
+        "Starting continuous checks for restricted browsers, remote access and screen-sharing applications..."
+    )
     try:
         started = process_monitor.start()
 
         if started:
+            report("Continuous application monitoring is active.")
             print("[PROCESS MONITOR] Continuous targeted process monitoring started.")
 
         else:
+            report("Continuous monitoring did not confirm a new start.")
             print(
                 "[PROCESS MONITOR] Continuous monitor was already active "
                 "or could not be started."
@@ -8529,6 +11023,7 @@ def activate_process_monitor(
         return bool(started)
 
     except Exception as error:
+        report("Continuous application monitoring could not be started.")
         print(
             "[PROCESS MONITOR] Failed to start continuous monitoring:",
             error,
@@ -8555,12 +11050,125 @@ def stop_process_monitor(
         )
 
 
+def minimize_preserved_launcher_browser(
+    process_monitor,
+):
+    """
+    Best-effort minimize of the normal browser window that launched Proctor.
+
+    Backward compatibility:
+    - Older ProcessMonitor builds that do not expose the new launcher-browser
+      methods continue to work unchanged.
+    - Failure to identify/minimize the launcher browser never blocks exam startup.
+    """
+
+    if process_monitor is None:
+        return False
+
+    minimize_launcher_browser = getattr(
+        process_monitor,
+        "minimize_launcher_browser",
+        None,
+    )
+
+    if not callable(minimize_launcher_browser):
+        print(
+            "[PROCESS MONITOR] Launcher-browser minimization is unavailable "
+            "in this ProcessMonitor build."
+        )
+
+        return False
+
+    try:
+        minimized = bool(minimize_launcher_browser())
+
+        if minimized:
+            print(
+                "[PROCESS MONITOR] Preserved launcher browser minimized "
+                "for the secure assessment."
+            )
+
+        else:
+            print(
+                "[PROCESS MONITOR] Preserved launcher browser was not minimized. "
+                "Secure kiosk startup will continue."
+            )
+
+        return minimized
+
+    except Exception as error:
+        print(
+            "[PROCESS MONITOR] Unable to minimize preserved launcher browser:",
+            error,
+        )
+
+        return False
+
+
+def restore_preserved_launcher_browser(
+    process_monitor,
+):
+    """
+    Best-effort restore/focus of the exact normal browser window that launched
+    Skolariq Proctor.
+
+    Important:
+    - This never opens a new browser.
+    - This never creates a new tab.
+    - Navigation remains the responsibility of the already-running Skolariq tab.
+    - Older ProcessMonitor builds remain supported.
+    """
+
+    if process_monitor is None:
+        return False
+
+    restore_launcher_browser = getattr(
+        process_monitor,
+        "restore_launcher_browser",
+        None,
+    )
+
+    if not callable(restore_launcher_browser):
+        print(
+            "[PROCESS MONITOR] Launcher-browser restoration is unavailable "
+            "in this ProcessMonitor build."
+        )
+
+        return False
+
+    try:
+        restored = bool(restore_launcher_browser())
+
+        if restored:
+            print(
+                "[PROCESS MONITOR] Preserved launcher browser restored "
+                "and foreground requested."
+            )
+
+        else:
+            print(
+                "[PROCESS MONITOR] Preserved launcher browser could not be "
+                "restored automatically."
+            )
+
+        return restored
+
+    except Exception as error:
+        print(
+            "[PROCESS MONITOR] Unable to restore preserved launcher browser:",
+            error,
+        )
+
+        return False
+
+
 def start_proctor_socket(
     session,
     tracking_start_event=None,
     audio_monitor=None,
     before_exam_complete_callback=None,
     before_tracking_start_callback=None,
+    audio_monitor_provider=None,
 ):
     """
     Start the native Socket.IO client.
@@ -8617,15 +11225,29 @@ def start_proctor_socket(
 
         socket_client.exam_completed_callback = exam_completed
 
-        if audio_monitor is not None:
+        if audio_monitor is not None or callable(audio_monitor_provider):
+
+            def resolve_audio_monitor():
+                return (
+                    audio_monitor_provider()
+                    if callable(audio_monitor_provider)
+                    else audio_monitor
+                )
 
             def microphone_devices_request(
                 data,
             ):
-                status = audio_monitor.get_status()
+                monitor = resolve_audio_monitor()
+                if monitor is None:
+                    return {
+                        "devices": [],
+                        "current_device": None,
+                        "reason": "MICROPHONE_INITIALIZING",
+                    }
+                status = monitor.get_status()
 
                 return {
-                    "devices": audio_monitor.get_available_microphones(),
+                    "devices": monitor.get_available_microphones(),
                     "current_device": status.get("active_microphone"),
                     "reason": None,
                 }
@@ -8655,7 +11277,10 @@ def start_proctor_socket(
                         "reason": "MICROPHONE_DEVICE_KEY_REQUIRED",
                     }
 
-                return audio_monitor.switch_microphone(
+                monitor = resolve_audio_monitor()
+                if monitor is None:
+                    return {"success": False, "reason": "MICROPHONE_INITIALIZING"}
+                return monitor.switch_microphone(
                     device_key=device_key,
                     timeout=8.0,
                 )
@@ -9179,7 +11804,9 @@ def get_object_anomalies(
 
 def initialize_proctoring_pipeline(
     session,
+    startup_status_callback=None,
 ):
+    report = startup_status_callback or (lambda message: None)
     camera = None
 
     microphone = None
@@ -9219,12 +11846,15 @@ def initialize_proctoring_pipeline(
 
         print("[PROCTOR] Initializing native proctoring hardware...")
 
+        report("Opening your camera...")
         print("[CAMERA] Starting camera...")
 
         camera = open_camera()
 
+        report("Camera is ready.")
         print("[CAMERA] Camera opened successfully.")
 
+        report("Checking available microphone devices...")
         print("[MICROPHONE] Discovering microphone devices...")
 
         audio_device_manager = AudioDeviceManager()
@@ -9252,6 +11882,7 @@ def initialize_proctoring_pipeline(
             f"{selected_microphone.get('sample_rate')}"
         )
 
+        report("Microphone selected. Preparing audio checks...")
         print("[VOICE] Initializing voice activity detector...")
 
         voice_activity_detector = VoiceActivityDetector(
@@ -9270,15 +11901,23 @@ def initialize_proctoring_pipeline(
 
         audio_event_queue = queue.Queue()
 
+        model_paths = get_required_production_model_paths()
+
+        report("Preparing face detection...")
         print("[MEDIAPIPE FACE DETECTOR] Loading face detector...")
 
-        face_detector = MediaPipeFaceDetector()
+        face_detector = MediaPipeFaceDetector(
+            model_path=model_paths["face_detector"],
+        )
 
         print("[MEDIAPIPE FACE DETECTOR] Face detector loaded successfully.")
 
+        report("Preparing facial tracking...")
         print("[FACE LANDMARKER] Loading MediaPipe Face Landmarker...")
 
-        face_landmarker = FaceLandmarker()
+        face_landmarker = FaceLandmarker(
+            model_path=model_paths["face_landmarker"],
+        )
 
         print("[FACE LANDMARKER] MediaPipe model loaded successfully.")
 
@@ -9294,9 +11933,12 @@ def initialize_proctoring_pipeline(
 
         print("[HEAD] Head tracker initialized.")
 
+        report("Preparing posture detection...")
         print("[POSE] Loading MediaPipe Pose Landmarker...")
 
-        pose_landmarker = PoseLandmarker()
+        pose_landmarker = PoseLandmarker(
+            model_path=model_paths["pose_landmarker"],
+        )
 
         print("[POSE] Pose Landmarker loaded successfully.")
 
@@ -9306,12 +11948,16 @@ def initialize_proctoring_pipeline(
 
         print("[POSTURE] Posture monitor initialized.")
 
+        report("Preparing object detection...")
         print("[YOLO26] Loading object detector...")
 
-        object_detector = YOLO26ObjectDetector()
+        object_detector = YOLO26ObjectDetector(
+            model_path=model_paths["object_detector"],
+        )
 
         print("[YOLO26] Object detector loaded successfully.")
 
+        report("Preparing secure evidence handling...")
         print("[EVIDENCE] Initializing evidence store...")
 
         real_evidence_store = EvidenceStore(
@@ -9362,6 +12008,7 @@ def initialize_proctoring_pipeline(
         # AnomalyManager are ready. The monitor preserves the original PCM
         # stream for evidence while the VAD can independently use its
         # detector-compatible processing path.
+        report("Starting microphone monitoring...")
         print("[AUDIO] Starting audio monitor...")
 
         audio_monitor = IncidentRecordingAudioMonitor(
@@ -9379,8 +12026,10 @@ def initialize_proctoring_pipeline(
 
         microphone = audio_monitor
 
+        report("Microphone monitoring is ready.")
         print("[AUDIO] Audio monitor started successfully.")
 
+        report("Preparing secure assessment services...")
         print("[API] Initializing proctoring API...")
 
         proctoring_api = ProctoringAPI(token=session.get("raw_token"))
@@ -9424,7 +12073,15 @@ def initialize_proctoring_pipeline(
             "shutdown_reason": None,
         }
 
-    except Exception:
+    except Exception as error:
+        print("[PROCTOR] Native proctoring pipeline initialization FAILED.")
+        traceback.print_exception(
+            type(error),
+            error,
+            error.__traceback__,
+            file=sys.stderr,
+        )
+
         cleanup_proctoring_pipeline(
             camera=camera,
             microphone=microphone,
@@ -12446,12 +15103,12 @@ def run_proctor_session(
 
     print("[PROCTOR] Proctoring session active.")
 
-    try:
+    process_monitor = None
 
+    try:
         run_proctoring_detection_loop(pipeline)
 
     except KeyboardInterrupt:
-
         print()
 
         print("[PROCTOR] Development stop requested.")
@@ -12462,7 +15119,6 @@ def run_proctor_session(
         )
 
     finally:
-
         final_reason = pipeline.get("shutdown_reason") or (
             "EXAM_COMPLETE" if exam_completed_flag else "SESSION_FINALIZATION"
         )
@@ -12479,7 +15135,33 @@ def run_proctor_session(
             reason=final_reason,
         )
 
-        stop_process_monitor_frontend_forwarder(pipeline)
+        if exam_completed_flag:
+            proctor_socket = pipeline.get("proctor_socket")
+
+            if proctor_socket is not None:
+                try:
+                    termination_sent = proctor_socket.notify_proctor_terminated(
+                        reason="EXAM_COMPLETE"
+                    )
+
+                    if termination_sent:
+                        print(
+                            "[PROCTOR] Successful exam completion "
+                            "termination notification sent."
+                        )
+
+                    else:
+                        print(
+                            "[PROCTOR] Successful exam completion "
+                            "termination notification could not be sent."
+                        )
+
+                except Exception as error:
+                    print(
+                        "[PROCTOR] Successful completion "
+                        "termination notification failed:",
+                        error,
+                    )
 
         stop_process_monitor_frontend_forwarder(pipeline)
 
@@ -12491,18 +15173,42 @@ def run_proctor_session(
             pipeline["process_monitor"] = None
 
         try:
+            kiosk.stop()
 
+        except Exception as error:
+            print(
+                "[PROCTOR] Kiosk stop error:",
+                error,
+            )
+
+        try:
             keyboard_lockdown.stop()
 
         except Exception as error:
-
             print(
                 "[PROCTOR] Keyboard unlock error:",
                 error,
             )
 
-        try:
+        if exam_completed_flag:
+            restored_launcher = restore_preserved_launcher_browser(process_monitor)
 
+            if restored_launcher:
+                print(
+                    "[PROCTOR] Exam completed. "
+                    "Original Skolariq launcher "
+                    "browser restored."
+                )
+
+            else:
+                print(
+                    "[PROCTOR] Exam completed, but "
+                    "the original Skolariq launcher "
+                    "browser could not be restored "
+                    "automatically."
+                )
+
+        try:
             cleanup_proctoring_pipeline(
                 camera=pipeline.get("camera"),
                 microphone=pipeline.get("microphone"),
@@ -12521,25 +15227,10 @@ def run_proctor_session(
             )
 
         except Exception as error:
-
             print(
                 "[PROCTOR] Pipeline cleanup error:",
                 error,
             )
-
-        try:
-
-            kiosk.stop()
-
-        except Exception as error:
-
-            print(
-                "[PROCTOR] Kiosk stop error:",
-                error,
-            )
-
-        if exam_completed_flag:
-            open_assessments_center()
 
 
 def terminate_startup_failure(
@@ -12656,6 +15347,29 @@ def main():
     # "proctor-tracking-start" to this Python client.
     tracking_start_event = threading.Event()
 
+    # Human-readable preparation messages are buffered until the authenticated
+    # proctor socket has connected and joined its session room. Only meaningful
+    # startup stages are added here; token/session/debug diagnostics remain
+    # console-only.
+    startup_status_queue = queue.Queue()
+
+    configured_protocol_scheme = str(
+        getattr(
+            settings,
+            "PROCTOR_PROTOCOL_SCHEME",
+            PROTOCOL_SCHEME,
+        )
+        or ""
+    ).strip()
+
+    if configured_protocol_scheme and configured_protocol_scheme != PROTOCOL_SCHEME:
+        raise RuntimeError(
+            "Server runtime configuration protocol does not match the "
+            "installed application protocol. "
+            f"installed={PROTOCOL_SCHEME} "
+            f"server={configured_protocol_scheme}"
+        )
+
     token = get_launch_token()
 
     try:
@@ -12685,51 +15399,192 @@ def main():
         safe_session_log,
     )
 
-    # A valid new launch may supersede an independently running stale proctor.
-    # This cleanup is deliberately best-effort and MUST NEVER prevent the new
-    # assessment from starting. The cleanup implementation also protects this
-    # process and every launcher/ancestor in its active process chain.
+    kiosk = None
+    keyboard_lockdown = None
+    socket_client = None
+    process_monitor = None
+    pipeline = None
+    startup_forwarder = None
+    process_monitor_frontend_queue = queue.Queue()
+    startup_phase = threading.Event()
+    startup_phase.set()
+    startup_phase_lock = threading.Lock()
+
+    def report(message):
+        queue_startup_status(startup_status_queue, message)
+
+    def process_frontend_callback(payload):
+        with startup_phase_lock:
+            if startup_phase.is_set():
+                message = _get_process_monitor_frontend_message(payload)
+                if message:
+                    startup_status_queue.put(
+                        {"message": message, "legacy_process_notice": True}
+                    )
+            else:
+                process_monitor_frontend_queue.put(payload)
+
+    def before_tracking_start():
+        if pipeline is None or not pipeline.get("audio_monitor"):
+            raise RuntimeError("Native pipeline is not ready for tracking.")
+        reset_audio_tracking_state(pipeline)
+
+    def before_exam_complete():
+        if pipeline is not None:
+            return wait_for_final_evidence_flush(
+                pipeline=pipeline, reason="EXAM_COMPLETE"
+            )
+        return False
+
     try:
-        terminate_previous_proctor_instances()
-    except Exception as error:
+        report("Preparing Skolariq Proctor for your assessment...")
+        report("Connecting to the secure assessment session...")
+        socket_client = start_proctor_socket(
+            session,
+            tracking_start_event=tracking_start_event,
+            audio_monitor_provider=lambda: (
+                pipeline.get("audio_monitor") if pipeline is not None else None
+            ),
+            before_exam_complete_callback=before_exam_complete,
+            before_tracking_start_callback=before_tracking_start,
+        )
+        if socket_client is None:
+            raise RuntimeError("Secure proctor socket could not be started.")
+        report("Secure assessment connection established.")
+        startup_forwarder = start_startup_status_forwarder(
+            startup_status_queue, socket_client
+        )
+        # Let the room join happen before expensive native work where possible.
+        # A slow/offline connection does not block the hardware checks forever.
+        initial_join_deadline = time.monotonic() + 3.0
+        while time.monotonic() < initial_join_deadline:
+            if (
+                getattr(socket_client.sio, "connected", False)
+                and socket_client.joined_room
+            ):
+                break
+            time.sleep(0.05)
+        report("Checking required application files...")
+
+        (
+            models_valid,
+            required_model_paths,
+            invalid_models,
+        ) = validate_required_production_models()
+
+        if not models_valid:
+            print()
+            print("[MODEL VALIDATION] Required application file validation FAILED.")
+
+            # for invalid_model in invalid_models:
+            #     print(
+            #         "[MODEL VALIDATION] Missing/invalid resource "
+            #         f"| key={invalid_model.get('key')} "
+            #         f"| path={invalid_model.get('path')}"
+            #     )
+            for invalid_model in invalid_models:
+                print(
+                    "[MODEL VALIDATION] Invalid production resource "
+                    f"| key={invalid_model.get('key')} "
+                    f"| reason={invalid_model.get('reason')} "
+                    f"| path={invalid_model.get('path')} "
+                    f"| size={invalid_model.get('size')} "
+                    f"| expected_sha256={invalid_model.get('expected_sha256')} "
+                    f"| actual_sha256={invalid_model.get('actual_sha256')}"
+                )
+
+            print(
+                "[MODEL VALIDATION] Startup blocked because the production "
+                "detection pipeline is incomplete."
+            )
+
+            stop_startup_status_forwarder(startup_status_queue, startup_forwarder)
+            startup_forwarder = None
+            notify = getattr(socket_client, "notify_application_integrity_error", None)
+            delivered = False
+            try:
+                if callable(notify) and getattr(socket_client, "joined_room", False):
+                    delivered = bool(notify(MODEL_VALIDATION_FRONTEND_MESSAGE))
+            except Exception:
+                pass
+            if not delivered:
+                emit_startup_model_validation_error(session)
+            else:
+                time.sleep(0.25)
+
+            print("[PROCTOR] " + MODEL_VALIDATION_FRONTEND_MESSAGE)
+
+            sys.exit(1)
+
         print(
-            "[PROCTOR][DUPLICATE CLEANUP] Unexpected cleanup error; "
-            "continuing startup safely. "
-            f"Reason: {error}"
+            "[MODEL VALIDATION] Required production model files verified "
+            f"| count={len(required_model_paths)}"
         )
 
-    kiosk = None
+        report("Required application files are ready.")
 
-    keyboard_lockdown = None
+        report("Checking for an earlier Skolariq Proctor session...")
 
-    socket_client = None
+        # A valid new launch may supersede an independently running stale proctor.
+        # This cleanup is deliberately best-effort and MUST NEVER prevent the new
+        # assessment from starting. The cleanup implementation also protects this
+        # process and every launcher/ancestor in its active process chain.
+        try:
+            terminate_previous_proctor_instances(startup_status_callback=report)
+        except Exception as error:
+            report("Previous application cleanup could not be fully verified.")
+            print(
+                "[PROCTOR][DUPLICATE CLEANUP] Unexpected cleanup error; "
+                "continuing startup safely. "
+                f"Reason: {error}"
+            )
 
-    process_monitor = None
-
-    pipeline = None
-
-    # ProcessMonitor may detect and close restricted applications before the
-    # Socket.IO connection exists. Keep only frontend-safe message payloads in
-    # this queue until the proctor socket has joined its room.
-    process_monitor_frontend_queue = queue.Queue()
-
-    try:
+        report("Previous session check completed.")
 
         print()
 
         print("[PROCTOR] Securing desktop before camera and microphone startup...")
 
+        report("Checking for applications that may interfere with the assessment...")
+
         process_monitor = prepare_process_monitor(
-            frontend_event_callback=process_monitor_frontend_queue.put,
+            frontend_event_callback=process_frontend_callback,
         )
 
-        perform_pre_exam_process_cleanup(process_monitor)
+        report(
+            "Checking for remote access, screen-sharing and other restricted applications..."
+        )
+        cleanup_result = perform_pre_exam_process_cleanup(process_monitor)
+        if not cleanup_result.get("supported"):
+            report("Pre-assessment application cleanup is unavailable.")
+        elif cleanup_result.get("cleanup_error"):
+            report("Application cleanup could not be fully verified.")
+        else:
+            detected_count = len(cleanup_result.get("detected", []))
+            terminated_count = len(cleanup_result.get("terminated", []))
+            failed_count = len(cleanup_result.get("failed", []))
+            if detected_count:
+                report(f"Restricted applications detected: {detected_count}.")
+            else:
+                report("No restricted applications were reported by the startup scan.")
+            if terminated_count:
+                report(f"Restricted applications closed: {terminated_count}.")
+            if failed_count:
+                report(
+                    f"Some applications could not be closed yet ({failed_count}). Monitoring will continue."
+                )
+
+        report("Application safety checks completed.")
 
         print()
 
         print("[PROCTOR] Performing mandatory " "camera and microphone check...")
 
-        pipeline = initialize_proctoring_pipeline(session)
+        report("Checking your camera and microphone...")
+
+        pipeline = initialize_proctoring_pipeline(
+            session, startup_status_callback=report
+        )
 
         pipeline["process_monitor"] = process_monitor
         pipeline["process_monitor_frontend_queue"] = process_monitor_frontend_queue
@@ -12740,36 +15595,13 @@ def main():
 
         print("[PROCTOR] Microphone check: PASSED")
 
+        report("Camera and microphone are ready.")
+
         print()
 
         print("[PROCTOR] Starting secure exam " "environment...")
 
-        # Attach the new tracking gate before starting the socket.
-        # The detection loop will keep the camera/microphone alive,
-        # but all detector/anomaly/evidence work remains paused until
-        # this event is set by the validated socket start signal.
         pipeline["tracking_start_event"] = tracking_start_event
-
-        def before_tracking_start():
-            # Match the working test_v2 behavior: discard bootstrap audio and
-            # begin the real assessment from a fresh VAD/incident state.
-            reset_audio_tracking_state(pipeline)
-
-        def before_exam_complete():
-            return wait_for_final_evidence_flush(
-                pipeline=pipeline,
-                reason="EXAM_COMPLETE",
-            )
-
-        socket_client = start_proctor_socket(
-            session,
-            tracking_start_event=tracking_start_event,
-            audio_monitor=pipeline.get("audio_monitor"),
-            before_exam_complete_callback=before_exam_complete,
-            before_tracking_start_callback=before_tracking_start,
-        )
-
-        # Attach the same live socket client to the running pipeline.
         pipeline["proctor_socket"] = socket_client
 
         if socket_client is not None:
@@ -12832,18 +15664,41 @@ def main():
                 reason="SECURE_DESKTOP",
             )
 
-        kiosk, kiosk_process = start_kiosk(
-            token,
-            proctor_socket=socket_client,
-            before_security_termination_callback=before_security_termination,
-        )
+        join_deadline = time.monotonic() + 5.0
+        while time.monotonic() < join_deadline:
+            if (
+                getattr(socket_client.sio, "connected", False)
+                and socket_client.joined_room
+            ):
+                break
+            time.sleep(0.05)
 
+        report("Opening the secure assessment environment...")
+
+        try:
+            kiosk, kiosk_process = start_kiosk(
+                token,
+                proctor_socket=socket_client,
+                before_security_termination_callback=before_security_termination,
+            )
+        except SystemExit:
+            report(
+                "Secure assessment window could not be opened. Please restart the application."
+            )
+            raise
+
+        report("Secure assessment window opened.")
         activate_process_monitor(
             process_monitor=process_monitor,
             kiosk_process=kiosk_process,
+            startup_status_callback=report,
         )
 
+        report("Preparing secure keyboard controls...")
         keyboard_lockdown = start_keyboard_lockdown()
+        with startup_phase_lock:
+            startup_phase.clear()
+            report("Secure assessment environment is ready.")
 
         run_proctor_session(
             kiosk,
@@ -12860,6 +15715,23 @@ def main():
         print("[PROCTOR] Startup/session failure.")
 
         print(f"[PROCTOR] Reason: {error}")
+
+        traceback.print_exception(
+            type(error),
+            error,
+            error.__traceback__,
+            file=sys.stderr,
+        )
+
+        if startup_forwarder is not None and startup_phase.is_set():
+            report(
+                "Secure assessment setup could not continue. Please restart the application or contact support."
+            )
+            stop_startup_status_forwarder(startup_status_queue, startup_forwarder)
+            startup_forwarder = None
+
+        if pipeline is not None:
+            stop_process_monitor_frontend_forwarder(pipeline)
 
         terminate_startup_failure(
             kiosk=kiosk,
@@ -12878,6 +15750,8 @@ def main():
         pipeline = None
 
     finally:
+
+        stop_startup_status_forwarder(startup_status_queue, startup_forwarder)
 
         if pipeline is not None:
             try:

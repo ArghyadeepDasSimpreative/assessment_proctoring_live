@@ -1,8 +1,15 @@
 Windows Registry Editor Version 5.00
 
-[HKEY_CURRENT_USER\Software\Classes\skolariq-proctor]
-@="URL:Skolariq Proctor"
+[HKEY_CURRENT_USER\Software\Classes\skolariq-dev-proctor]
+@="URL:Skolariq Proctor Development"
 "URL Protocol"=""
 
-[HKEY_CURRENT_USER\Software\Classes\skolariq-proctor\shell\open\command]
-@="cmd.exe /c \"D:\\Arghyadeep2\\assessment_proctoring_live\\launch_proctor.bat\" \"%1\""
+[HKEY_CURRENT_USER\Software\Classes\skolariq-dev-proctor\shell\open\command]
+@="\"C:\\Windows\\System32\\cmd.exe\" /d /c \"\"D:\\Arghyadeep2\\assessment_proctoring_live\\launch_proctor.bat\" \"%1\"\""
+
+[HKEY_CURRENT_USER\Software\Classes\skolariq-dev-proctor-test]
+@="URL:Skolariq Proctor Development Setup Trial"
+"URL Protocol"=""
+
+[HKEY_CURRENT_USER\Software\Classes\skolariq-dev-proctor-test\shell\open\command]
+@="\"C:\\Windows\\System32\\cmd.exe\" /d /c \"\"D:\\Arghyadeep2\\assessment_proctoring_live\\launch_proctor.bat\" \"%1\"\""

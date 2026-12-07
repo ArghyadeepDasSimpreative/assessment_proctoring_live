@@ -25,6 +25,7 @@ httpx==0.28.1
 idna==3.19
 Jinja2==3.1.6
 kiwisolver==1.5.0
+lap==0.5.13
 MarkupSafe==3.0.3
 matplotlib==3.11.1
 mediapipe==1.0.1
@@ -70,7 +71,7 @@ pywin32==312
 pywin32-ctypes==0.2.3
 PyYAML==6.0.3
 requests==2.34.2
-setuptools==84.0.0
+setuptools==80.10.2
 silero-vad-lite==0.2.1
 simple-websocket==1.1.0
 six==1.17.0
@@ -87,6 +88,7 @@ ultralytics-thop==2.1.6
 urllib3==2.7.0
 uvicorn==0.52.4
 watchfiles==1.2.0
+webrtcvad==2.0.10
 webrtcvad-wheels==2.0.14
 websocket-client==1.9.2
 websockets==17.0.1
